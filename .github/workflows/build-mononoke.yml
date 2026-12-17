@@ -1,0 +1,168 @@
+name: Build Mononoke (Linux & macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: "Cargo packages to build (space-separated, e.g. 'mononoke git_server lfs_server')"
+        required: true
+        default: "mononoke git_server"
+      profile:
+        description: "Cargo build profile"
+        type: choice
+        options:
+          - release
+          - dev
+        default: "release"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  build-macos:
+    name: Build macOS (arm64)
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system deps (Homebrew)
+        run: |
+          brew install fbthrift openssl@3 pkgconf cmake
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: eden/mononoke -> target
+
+      - name: Configure Thrift wrapper
+        run: |
+          FBTHRIFT_PREFIX="$(brew --prefix fbthrift)"
+          cat <<EOF > "$RUNNER_TEMP/thrift_wrapper.sh"
+          #!/bin/sh
+          exec "$FBTHRIFT_PREFIX/bin/thrift1" -I "$GITHUB_WORKSPACE" -I "$FBTHRIFT_PREFIX/include" "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/thrift_wrapper.sh"
+          echo "THRIFT=$RUNNER_TEMP/thrift_wrapper.sh" >> "$GITHUB_ENV"
+          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Build Mononoke binaries
+        working-directory: eden/mononoke
+        run: |
+          PROFILE_FLAG=""
+          if [ "${{ inputs.profile }}" = "release" ]; then
+            PROFILE_FLAG="--release"
+          fi
+          PKG_ARGS=""
+          for pkg in ${{ inputs.packages }}; do
+            PKG_ARGS="$PKG_ARGS -p $pkg"
+          done
+          cargo build $PROFILE_FLAG $PKG_ARGS
+
+      - name: Package binaries
+        run: |
+          TARGET_DIR="eden/mononoke/target/$([ "${{ inputs.profile }}" = "release" ] && echo release || echo debug)"
+          mkdir -p _dist/mononoke-macos-arm64
+          for pkg in ${{ inputs.packages }}; do
+            if [ -f "$TARGET_DIR/$pkg" ]; then
+              cp "$TARGET_DIR/$pkg" _dist/mononoke-macos-arm64/
+            fi
+          done
+          ls -lh _dist/mononoke-macos-arm64/
+          tar -czf _dist/mononoke-macos-arm64.tar.gz -C _dist mononoke-macos-arm64
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mononoke-macos-arm64
+          path: _dist/mononoke-macos-arm64.tar.gz
+
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      SCCACHE_GHA_ENABLED: "on"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.10
+        with:
+          version: "v0.14.0"
+
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake ninja-build pkg-config \
+            libssl-dev libsqlite3-dev libcurl4-openssl-dev \
+            libclang-dev clang flex bison
+          sudo python3 build/fbcode_builder/getdeps.py \
+            --allow-system-packages install-system-deps --recursive fbthrift
+
+      - name: Build fbthrift (thrift1 compiler)
+        run: |
+          python3 build/fbcode_builder/getdeps.py \
+            --allow-system-packages build --no-tests --build-type RelWithDebInfo fbthrift
+          FBTHRIFT_DIR="$(python3 build/fbcode_builder/getdeps.py --allow-system-packages show-inst-dir fbthrift)"
+          cat <<EOF > "$RUNNER_TEMP/thrift_wrapper.sh"
+          #!/bin/sh
+          exec "$FBTHRIFT_DIR/bin/thrift1" -I "$GITHUB_WORKSPACE" -I "$FBTHRIFT_DIR/include" "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/thrift_wrapper.sh"
+          echo "THRIFT=$RUNNER_TEMP/thrift_wrapper.sh" >> "$GITHUB_ENV"
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: eden/mononoke -> target
+
+      - name: Build Mononoke binaries
+        working-directory: eden/mononoke
+        run: |
+          PROFILE_FLAG=""
+          if [ "${{ inputs.profile }}" = "release" ]; then
+            PROFILE_FLAG="--release"
+          fi
+          PKG_ARGS=""
+          for pkg in ${{ inputs.packages }}; do
+            PKG_ARGS="$PKG_ARGS -p $pkg"
+          done
+          cargo build $PROFILE_FLAG $PKG_ARGS
+
+      - name: Package binaries
+        run: |
+          TARGET_DIR="eden/mononoke/target/$([ "${{ inputs.profile }}" = "release" ] && echo release || echo debug)"
+          mkdir -p _dist/mononoke-linux-x86_64
+          for pkg in ${{ inputs.packages }}; do
+            if [ -f "$TARGET_DIR/$pkg" ]; then
+              cp "$TARGET_DIR/$pkg" _dist/mononoke-linux-x86_64/
+            fi
+          done
+          ls -lh _dist/mononoke-linux-x86_64/
+          tar -czf _dist/mononoke-linux-x86_64.tar.gz -C _dist mononoke-linux-x86_64
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mononoke-linux-x86_64
+          path: _dist/mononoke-linux-x86_64.tar.gz
