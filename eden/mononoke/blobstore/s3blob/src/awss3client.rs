@@ -16,6 +16,7 @@ use chrono::Utc;
 use rusoto_core::Region;
 use rusoto_credential::AwsCredentials;
 use rusoto_credential::CredentialsError;
+use rusoto_credential::EnvironmentProvider;
 use rusoto_credential::ProvideAwsCredentials;
 use rusoto_sts::WebIdentityProvider;
 use tokio::sync::Mutex;
@@ -192,9 +193,27 @@ impl AwsS3ClientPool {
         let semaphore =
             num_concurrent_operations.map(|operations| Arc::new(Semaphore::new(operations)));
 
-        let provider = CachingCredentialsProvider::new(WebIdentityProvider::from_k8s_env());
-
-        let client = Arc::new(get_s3_client(provider, region, semaphore.clone())?);
+        let region = match std::env::var("AWS_ENDPOINT_URL") {
+            Ok(endpoint) if !endpoint.is_empty() => Region::Custom {
+                name: std::env::var("AWS_REGION").unwrap_or_else(|_| "auto".to_string()),
+                endpoint,
+            },
+            _ => region,
+        };
+        
+         let client = if std::env::var("AWS_ACCESS_KEY_ID")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+        {
+            Arc::new(get_s3_client(
+                EnvironmentProvider::default(),
+                region,
+                semaphore.clone(),
+            )?)
+        } else {
+            let provider = CachingCredentialsProvider::new(WebIdentityProvider::from_k8s_env());
+            Arc::new(get_s3_client(provider, region, semaphore.clone())?)
+        };
 
         Ok(Arc::new(Self { client }))
     }
