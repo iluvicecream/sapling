@@ -149,6 +149,9 @@ jobs:
         if [ -d "$THRIFT_SITE/thrift/.dylibs" ] && [ ! -e "$CLI_DIR/thrift/.dylibs" ]; then
           cp -R "$THRIFT_SITE/thrift/.dylibs" "$CLI_DIR/thrift/.dylibs"
         fi
+        if [ -d "$THRIFT_SITE/apache" ] && [ ! -e "$CLI_DIR/apache" ]; then
+          cp -R "$THRIFT_SITE/apache" "$CLI_DIR/apache"
+        fi
         "$PYTHON" -m pip install --no-deps --target "$CLI_DIR" toml filelock
         "$PYTHON" - "$CLI_DIR/__main__.py" <<'PY'
         import pathlib, sys
@@ -158,8 +161,11 @@ jobs:
         p.write_text("".join(lines))
         PY
         chmod 755 "$CLI_DIR/__main__.py"
+        # Uninstall global packages so the smoke checks verify edenfsctl.real is self-contained.
+        "$PYTHON" -m pip uninstall -y --break-system-packages thrift toml filelock
         _install/usr/local/bin/edenfsctl.real --help
         _install/usr/local/bin/edenfsctl start --help
+        _install/usr/local/bin/edenfsctl clone --help
         mkdir _artifacts
         tar -czf _artifacts/eden-mac.tar.gz -C _install .
     - uses: actions/upload-artifact@v6
