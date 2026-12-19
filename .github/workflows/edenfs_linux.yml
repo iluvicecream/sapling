@@ -34,6 +34,8 @@ jobs:
     steps:
 
     - uses: actions/checkout@v6
+      with:
+        fetch-depth: 100
 
     - name: Set up sccache
       uses: mozilla-actions/sccache-action@v0.0.10
@@ -74,7 +76,9 @@ jobs:
     # commit with the time its fbsource commit landed, so that's the code this
     # commit was exported with, on a rerun too.
     - name: Find this commit's time
-      run: echo "COMMIT_TIME=$(git log -1 --format=%cI)" >> "$GITHUB_ENV"
+      run: |
+        COMMIT_TIME="$(git log -1 --grep='^fbshipit-source-id:' --format=%cI)"
+        echo "COMMIT_TIME=$COMMIT_TIME" >> "$GITHUB_ENV"
 
     # fbcode_builder compiles with -g whatever the build type, and with their
     # debug info the test executables alone take about 30 GB.
