@@ -262,6 +262,7 @@ struct FactoryRepoLoader<Repo> {
     origin: BuildOrigin,
 }
 
+#[async_trait]
 impl<Repo> RepoLoader<Repo> for FactoryRepoLoader<Repo>
 where
     Repo: for<'builder> AsyncBuildable<'builder, RepoFactoryBuilder<'builder>>
@@ -351,6 +352,18 @@ where
             result
         }
         .boxed()
+    }
+
+    /// A repo the manifest does not list that is found by name, as
+    /// `get_or_load_repo` finds it. A listed repo is served only once the
+    /// manifest or ShardManager adds it.
+    async fn find(&self, repo_name: &str) -> Result<Option<i32>> {
+        Ok(self
+            .configs
+            .find_unlisted_repo(repo_name)
+            .await?
+            .filter(|repo_config| repo_config.enabled)
+            .map(|repo_config| repo_config.repoid.id()))
     }
 }
 
@@ -842,7 +855,7 @@ where
         // A repo the manifest marks disabled is not served, so its spec isn't read.
         Some(false) => return Ok(None),
         Some(true) => configs.get_or_load_repo_config(repo_name),
-        None => match configs.find_unlisted_repo(repo_name).transpose() {
+        None => match configs.find_unlisted_repo(repo_name).await.transpose() {
             Some(repo_config) => repo_config,
             None => return Ok(None),
         },
@@ -918,12 +931,13 @@ struct ReconcileConfigSource {
 }
 
 impl ConfigSource for ReconcileConfigSource {
-    /// The manifest's repos. Reconcile builds and drops only the manager's; any
-    /// other repo loaded on request is kept up to date like a deep-sharded one:
-    /// rebuilt on change and kept when disabled, but dropped when it leaves the
-    /// manifest. Reconcile never builds one.
+    /// The manifest's repos, and the repos found by name that the knob still
+    /// finds. Reconcile builds and drops only the manager's; any other repo
+    /// loaded on request is kept up to date like a deep-sharded one: rebuilt on
+    /// change and kept when disabled, but dropped when it leaves this list.
+    /// Reconcile never builds one.
     fn manifest(&self) -> Vec<ManifestEntry> {
-        self.configs.manifest().map_or_else(Vec::new, |m| {
+        let listed = self.configs.manifest().map_or_else(Vec::new, |m| {
             m.repos()
                 .iter()
                 .map(|e| ManifestEntry {
@@ -931,7 +945,16 @@ impl ConfigSource for ReconcileConfigSource {
                     is_deep_sharded: e.is_deep_sharded || !self.managed.includes(&e.repo_name),
                 })
                 .collect()
-        })
+        });
+        let found = self
+            .configs
+            .found_unlisted_repo_names()
+            .into_iter()
+            .map(|name| ManifestEntry {
+                name,
+                is_deep_sharded: true,
+            });
+        listed.into_iter().chain(found).collect()
     }
 
     fn desired(&self, name: &str) -> Option<DesiredRepo> {
@@ -1304,6 +1327,7 @@ where
                 build_errors,
             }));
             self.unload_idle_repos();
+            self.remove_unfound_repos();
 
             // Evict spec-hash cache entries for repos no longer in the manifest.
             // Done here (once per pass) because ConfigSource has no end-of-pass
@@ -1331,18 +1355,18 @@ where
         }
     }
 
-    /// Unloads the built deep-sharded repos that nothing has used for their
-    /// idle window. The next request builds them again. Shallow members are
-    /// skipped, so they stay built.
+    /// Unloads the built deep-sharded repos, and repos the manifest does not
+    /// list, that nothing has used for their idle window. The next request
+    /// builds them again. Shallow members are skipped, so they stay built.
     fn unload_idle_repos(&self) {
         let Some(manifest) = self.configs.manifest() else {
             return;
         };
         let now = Instant::now();
         for name in self.repos.iter_loaded_names() {
-            if !manifest
+            if manifest
                 .repo(&name)
-                .is_some_and(|entry| entry.is_deep_sharded)
+                .is_some_and(|entry| !entry.is_deep_sharded)
             {
                 continue;
             }
@@ -1359,6 +1383,33 @@ where
             let mut scuba = self.repo_factory.env.scuba_sample_builder.clone();
             scuba.add("repo", name.as_str());
             scuba.log_with_msg("Lazy repo unloaded", None);
+        }
+    }
+
+    /// Removes the repos the manifest does not list that are no longer found
+    /// by name ([`MononokeConfigs::found_unlisted_repo_names`]), built or not,
+    /// with their subscriptions: their next request finds nothing instead of
+    /// building them again.
+    fn remove_unfound_repos(&self) {
+        let Some(manifest) = self.configs.manifest() else {
+            return;
+        };
+        // Names before the found list: a request subscribes a repo before it
+        // adds its slot, so a slot listed here is found below unless the repo
+        // went away.
+        let names: Vec<String> = self.repos.iter_names().collect();
+        let found: HashSet<String> = self
+            .configs
+            .found_unlisted_repo_names()
+            .into_iter()
+            .collect();
+        for name in names
+            .iter()
+            .filter(|name| manifest.repo(name).is_none() && !found.contains(*name))
+        {
+            self.repos.remove(name);
+            unsubscribe_if_absent(&self.repos, &self.configs, name);
+            info!("Removed repo no longer found by name: {}", name);
         }
     }
 
