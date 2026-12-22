@@ -47,7 +47,7 @@ sapling-dag-types = { version = "0.2.0", path = "../../scm/lib/dag/dag-types" }
 sapling-edenapi_types = { version = "0.1.0", path = "../../scm/lib/edenapi/types" }
 sapling-revisionstore_types = { version = "0.1.0", path = "../../scm/lib/revisionstore/types" }
 thiserror = "2.0.21"
-tracing = { version = "0.1.44", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 unbundle = { version = "0.1.0", path = "../repo_client/unbundle" }
 
 [dev-dependencies]
@@ -69,7 +69,7 @@ sql_construct = { version = "0.1.0", path = "../common/sql_construct" }
 tempfile = "3.27.0"
 test_repo_factory = { version = "0.1.0", path = "../repo_factory/test_repo_factory" }
 tests_utils = { version = "0.1.0", path = "../tests/utils" }
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
 
 [lints]
 workspace = true

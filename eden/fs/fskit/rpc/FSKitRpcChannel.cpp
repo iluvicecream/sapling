@@ -24,7 +24,6 @@
 #include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
-#include <time.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cerrno>
@@ -43,16 +42,13 @@
 #include "eden/fs/fskit/FSKitDispatcher.h"
 #include "eden/fs/fskit/rpc/FSKitRpc.pb.h"
 #include "eden/fs/inodes/InodeMetadata.h"
+#include "eden/fs/inodes/RequestContext.h"
 #include "eden/fs/takeover/TakeoverData.h"
 #include "eden/fs/telemetry/EdenStats.h"
 
 namespace facebook::eden {
 namespace {
 
-// A dispatch thread serves a request until its result is ready or pending,
-// and writes the replies of pending ones later. FuseChannel uses the same
-// worker count.
-constexpr size_t kDispatchThreadCount = 16;
 // The smallest limit on requests in flight. The extension keeps a few dozen
 // requests outstanding when its background queues are full, and each request
 // it timed out still counts here. Below that the reader would stop on a
@@ -70,6 +66,59 @@ constexpr const char* kHandedOver = "FSKit RPC session is being handed over";
 // bulk frames run up to 1MiB of raw bytes, so each would otherwise drain
 // through the socket in ~8KiB producer/consumer wakeup cycles.
 constexpr int kSocketBufferBytes = 1 << 20;
+
+std::string_view opcodeName(fskit::rpc::Opcode opcode) {
+  switch (opcode) {
+    case fskit::rpc::Opcode::GetAttributes:
+      return "fskit_getattr";
+    case fskit::rpc::Opcode::SetAttributes:
+      return "fskit_setattr";
+    case fskit::rpc::Opcode::Lookup:
+      return "fskit_lookup";
+    case fskit::rpc::Opcode::VerifyRoot:
+      return "fskit_verify_root";
+    case fskit::rpc::Opcode::ReadDirectory:
+      return "fskit_readdir";
+    case fskit::rpc::Opcode::ReadLink:
+      return "fskit_readlink";
+    case fskit::rpc::Opcode::Read:
+      return "fskit_read";
+    case fskit::rpc::Opcode::Write:
+      return "fskit_write";
+    case fskit::rpc::Opcode::Create:
+      return "fskit_create";
+    case fskit::rpc::Opcode::Mkdir:
+      return "fskit_mkdir";
+    case fskit::rpc::Opcode::Symlink:
+      return "fskit_symlink";
+    case fskit::rpc::Opcode::MakeSocket:
+      return "fskit_mksock";
+    case fskit::rpc::Opcode::Remove:
+      return "fskit_remove";
+    case fskit::rpc::Opcode::Rmdir:
+      return "fskit_rmdir";
+    case fskit::rpc::Opcode::Rename:
+      return "fskit_rename";
+    default:
+      return "fskit";
+  }
+}
+
+// What one extension request fetches with: the file system cause and import
+// priority a FUSE or NFS request has, so a read from the view is not queued
+// behind Thrift callers, and the parent directory counts walk detection
+// reads.
+class FSKitFetchContext : public FsObjectFetchContext {
+ public:
+  explicit FSKitFetchContext(fskit::rpc::Opcode opcode) : opcode_{opcode} {}
+
+  std::optional<std::string_view> getCauseDetail() const override {
+    return opcodeName(opcode_);
+  }
+
+ private:
+  const fskit::rpc::Opcode opcode_;
+};
 
 // These threads sit on the synchronous path of every filesystem operation;
 // Darwin schedules default-QoS threads on efficiency cores, which lengthens
@@ -105,13 +154,6 @@ Message parseMessage(const std::vector<uint8_t>& payload) {
           payload.data(), static_cast<int>(payload.size()))) {
     throw std::system_error(
         EPROTO, std::generic_category(), "invalid FSKit RPC payload");
-  }
-  if constexpr (requires { message.start_deadline_uptime_nanos(); }) {
-    const auto deadline = message.start_deadline_uptime_nanos();
-    if (deadline != 0 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) {
-      throw std::system_error(
-          ETIMEDOUT, std::generic_category(), "FSKit RPC mutation expired");
-    }
   }
   return message;
 }
@@ -542,7 +584,6 @@ bool returnsReply(fskit::rpc::Opcode opcode) {
     case fskit::rpc::Opcode::ReadLink:
     case fskit::rpc::Opcode::Read:
     case fskit::rpc::Opcode::Write:
-    case fskit::rpc::Opcode::Fsync:
     case fskit::rpc::Opcode::Create:
     case fskit::rpc::Opcode::Mkdir:
     case fskit::rpc::Opcode::Symlink:
@@ -805,6 +846,7 @@ FSKitRpcChannel::FSKitRpcChannel(
     std::unique_ptr<FSKitDispatcher> dispatcher,
     std::shared_ptr<ProcessInfoCache> processInfoCache,
     std::chrono::nanoseconds peerTimeout,
+    size_t numDispatchThreads,
     size_t maximumInFlightRequests,
     std::optional<TakeoverState> takeoverState)
     : socket_{std::move(socket)},
@@ -812,7 +854,9 @@ FSKitRpcChannel::FSKitRpcChannel(
       processAccessLog_{
           std::make_shared<ProcessAccessLog>(std::move(processInfoCache))},
       peerTimeout_{peerTimeout},
-      takeoverState_{std::move(takeoverState)} {
+      takeoverState_{std::move(takeoverState)},
+      dispatchThreadCount_{numDispatchThreads} {
+  XCHECK_GE(dispatchThreadCount_, 1ul);
   // FSKit always has a limit: the dispatch queue is unbounded, so nothing
   // else bounds the requests that were read and not answered. The session
   // end also waits for those requests.
@@ -907,7 +951,7 @@ folly::Future<FsChannel::StopFuture> FSKitRpcChannel::initialize() {
         sequences.acknowledged);
   }
   dispatchPool_ = std::make_unique<folly::CPUThreadPoolExecutor>(
-      kDispatchThreadCount,
+      dispatchThreadCount_,
       folly::CPUThreadPoolExecutor::makeLifoSemQueue(),
       std::make_shared<folly::InitThreadFactory>(
           std::make_shared<folly::NamedThreadFactory>("FSKitRpcDispatch"),
@@ -955,8 +999,6 @@ bool FSKitRpcChannel::takeoverStop() {
 
 bool FSKitRpcChannel::canTakeover(uint64_t protocolCapabilities) const {
   return helloComplete_.load(std::memory_order_acquire) &&
-      (negotiatedFeatures_.load(std::memory_order_acquire) &
-       fskit::rpc::kFeatureMutationDeadlines) != 0 &&
       (protocolCapabilities & TakeoverCapabilities::FSKIT) != 0;
 }
 
@@ -1321,8 +1363,10 @@ void FSKitRpcChannel::serveRequest(std::unique_ptr<Request> request) {
     }
     return;
   }
-  auto reply =
-      makeImmediateFutureWith([&] { return handleOperation(*request); });
+  auto reply = makeImmediateFutureWith([&] {
+    request->context = makeRefPtr<FSKitFetchContext>(request->header.opcode);
+    return handleOperation(*request);
+  });
   const bool ready = reply.isReady();
   if (dispatcher_) {
     dispatcher_->getStats()->increment(
@@ -1367,8 +1411,6 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleOperation(
       return handleRead(request);
     case fskit::rpc::Opcode::Write:
       return handleWrite(request);
-    case fskit::rpc::Opcode::Fsync:
-      return handleFsync(request);
     case fskit::rpc::Opcode::Create:
       return handleCreate(request);
     case fskit::rpc::Opcode::Mkdir:
@@ -1500,9 +1542,7 @@ void FSKitRpcChannel::handleHello(const Request& request) {
 
   fskit::rpc::v1::HelloResponse response;
   response.set_version(fskit::rpc::kProtocolVersion);
-  const auto features = hello.features() &
-      (fskit::rpc::kFeatureInvalidationAcks |
-       fskit::rpc::kFeatureMutationDeadlines);
+  const auto features = hello.features() & fskit::rpc::kFeatureInvalidationAcks;
   response.set_features(features);
   response.set_maximum_frame_bytes(frameBytes);
   response.set_maximum_read_bytes(readBytes);
@@ -1535,9 +1575,7 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleGetAttributes(
     const Request& request) {
   const auto message =
       parseMessage<fskit::rpc::v1::GetAttributesRequest>(request.payload);
-  return dispatcher_
-      ->getattr(
-          requireInode(message.inode()), ObjectFetchContext::getNullContext())
+  return dispatcher_->getattr(requireInode(message.inode()), request.context)
       .thenValue([](struct stat&& attributes) {
         fskit::rpc::v1::GetAttributesResponse response;
         *response.mutable_attributes() = makeAttributes(attributes);
@@ -1569,10 +1607,7 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleSetAttributes(
     desired.mtime = makeTimespec(source.modification_time());
   }
   return dispatcher_
-      ->setattr(
-          requireInode(message.inode()),
-          desired,
-          ObjectFetchContext::getNullContext())
+      ->setattr(requireInode(message.inode()), desired, request.context)
       .thenValue([](struct stat&& attributes) {
         fskit::rpc::v1::SetAttributesResponse response;
         *response.mutable_attributes() = makeAttributes(attributes);
@@ -1588,7 +1623,7 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleLookup(
       ->lookupIfExists(
           requireInode(message.parent_inode()),
           PathComponent{message.name()},
-          ObjectFetchContext::getNullContext())
+          request.context)
       .thenValue(
           [this, requested = message.name()](
               std::optional<FSKitDispatcher::LookupRes>&& child) -> Reply {
@@ -1618,9 +1653,7 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleVerifyRoot(
   const auto message =
       parseMessage<fskit::rpc::v1::VerifyRootRequest>(request.payload);
   return dispatcher_
-      ->getattr(
-          requireInode(message.root_inode()),
-          ObjectFetchContext::getNullContext())
+      ->getattr(requireInode(message.root_inode()), request.context)
       .thenValue([](struct stat&& attributes) {
         fskit::rpc::v1::VerifyRootResponse response;
         *response.mutable_attributes() = makeAttributes(attributes);
@@ -1650,7 +1683,7 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleReadDirectory(
           256,
           budget,
           message.requested_attributes(),
-          ObjectFetchContext::getNullContext())
+          request.context)
       .thenValue([maximumPayload](FSKitDispatcher::ReaddirRes&& page) {
         auto [payload, length] = encodeReaddirPage(page, maximumPayload);
         return Reply{.encoded = std::move(payload), .encodedLength = length};
@@ -1658,13 +1691,15 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleReadDirectory(
 }
 
 ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleReadLink(
-    const Request& request) {
+    Request& request) {
   const auto message =
       parseMessage<fskit::rpc::v1::ReadLinkRequest>(request.payload);
   const auto inode = requireInode(message.inode());
-  return dispatcher_->readlink(inode, ObjectFetchContext::getNullContext())
-      .thenValue([this, inode](std::string&& target) {
-        return dispatcher_->getattr(inode, ObjectFetchContext::getNullContext())
+  auto linkTarget = dispatcher_->readlink(inode, request.context);
+  return std::move(linkTarget)
+      .thenValue([this, inode, context = std::move(request.context)](
+                     std::string&& target) {
+        return dispatcher_->getattr(inode, context)
             .thenValue([target = std::move(target)](struct stat&& attributes) {
               fskit::rpc::v1::ReadLinkResponse response;
               response.set_target(target);
@@ -1675,7 +1710,7 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleReadLink(
 }
 
 ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleRead(
-    const Request& request) {
+    Request& request) {
   const auto message =
       parseMessage<fskit::rpc::v1::ReadRequest>(request.payload);
   if (message.size() > negotiatedReadBytes_.load(std::memory_order_acquire) ||
@@ -1689,7 +1724,7 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleRead(
       inode,
       message.size(),
       static_cast<FileOffset>(message.offset()),
-      ObjectFetchContext::getNullContext());
+      request.context);
   // The file data rides as raw frame bytes straight from the dispatcher's
   // IOBuf chain; it never passes through Protobuf.
   if (message.requested_attributes() == 0) {
@@ -1701,8 +1736,9 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleRead(
         });
   }
   return std::move(contents).thenValue(
-      [this, inode](FSKitDispatcher::ReadRes&& readResult) {
-        return dispatcher_->getattr(inode, ObjectFetchContext::getNullContext())
+      [this, inode, context = std::move(request.context)](
+          FSKitDispatcher::ReadRes&& readResult) {
+        return dispatcher_->getattr(inode, context)
             .thenValue([data = std::move(readResult.data)](
                            struct stat&& attributes) mutable {
               fskit::rpc::v1::ReadResponse response;
@@ -1742,7 +1778,7 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleWrite(
       inode,
       std::move(data),
       static_cast<FileOffset>(message.offset()),
-      ObjectFetchContext::getNullContext());
+      request.context);
   if (message.requested_attributes() == 0) {
     return std::move(applied).thenValue([](size_t written) {
       fskit::rpc::v1::WriteResponse response;
@@ -1750,28 +1786,15 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleWrite(
       return Reply{.payload = response.SerializeAsString()};
     });
   }
-  return std::move(applied).thenValue([this, inode](size_t written) {
-    return dispatcher_->getattr(inode, ObjectFetchContext::getNullContext())
-        .thenValue([written](struct stat&& attributes) {
-          fskit::rpc::v1::WriteResponse response;
-          response.set_written(static_cast<uint32_t>(written));
-          *response.mutable_attributes() = makeAttributes(attributes);
-          return Reply{.payload = response.SerializeAsString()};
-        });
-  });
-}
-
-ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleFsync(
-    const Request& request) {
-  const auto message =
-      parseMessage<fskit::rpc::v1::FsyncRequest>(request.payload);
-  const auto inode = requireInode(message.inode());
-  return dispatcher_
-      ->fsync(inode, message.data_only(), ObjectFetchContext::getNullContext())
-      .thenValue([](folly::Unit) {
-        // The extension discards post-fsync attributes, so none are fetched.
-        return Reply{
-            .payload = fskit::rpc::v1::FsyncResponse{}.SerializeAsString()};
+  return std::move(applied).thenValue(
+      [this, inode, context = std::move(request.context)](size_t written) {
+        return dispatcher_->getattr(inode, context)
+            .thenValue([written](struct stat&& attributes) {
+              fskit::rpc::v1::WriteResponse response;
+              response.set_written(static_cast<uint32_t>(written));
+              *response.mutable_attributes() = makeAttributes(attributes);
+              return Reply{.payload = response.SerializeAsString()};
+            });
       });
 }
 
@@ -1785,7 +1808,7 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleCreate(
           parent,
           PathComponent{message.name()},
           message.mode(),
-          ObjectFetchContext::getNullContext())
+          request.context)
       .thenValue([this](FSKitDispatcher::CreateRes&& created) {
         return createReply(created.ino, created.attr, created.parent);
       });
@@ -1801,7 +1824,7 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleMkdir(
           parent,
           PathComponent{message.name()},
           message.mode(),
-          ObjectFetchContext::getNullContext())
+          request.context)
       .thenValue([this](FSKitDispatcher::CreateRes&& created) {
         return createReply(created.ino, created.attr, created.parent);
       });
@@ -1817,7 +1840,7 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleSymlink(
           parent,
           PathComponent{message.name()},
           message.target(),
-          ObjectFetchContext::getNullContext())
+          request.context)
       .thenValue([this](FSKitDispatcher::CreateRes&& created) {
         return createReply(created.ino, created.attr, created.parent);
       });
@@ -1834,7 +1857,7 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleMakeSocket(
           PathComponent{message.name()},
           S_IFSOCK | (message.mode() & 07777),
           0,
-          ObjectFetchContext::getNullContext())
+          request.context)
       .thenValue([this](FSKitDispatcher::CreateRes&& created) {
         return createReply(created.ino, created.attr, created.parent);
       });
@@ -1863,14 +1886,11 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleRemove(
   const auto message =
       parseMessage<fskit::rpc::v1::RemoveRequest>(request.payload);
   const auto parent = requireInode(message.parent_inode());
-  auto removal = directory ? dispatcher_->rmdir(
-                                 parent,
-                                 PathComponent{message.name()},
-                                 ObjectFetchContext::getNullContext())
-                           : dispatcher_->unlink(
-                                 parent,
-                                 PathComponent{message.name()},
-                                 ObjectFetchContext::getNullContext());
+  auto removal = directory
+      ? dispatcher_->rmdir(
+            parent, PathComponent{message.name()}, request.context)
+      : dispatcher_->unlink(
+            parent, PathComponent{message.name()}, request.context);
   return std::move(removal).thenValue([](FSKitDispatcher::RemoveRes&& removed) {
     fskit::rpc::v1::RemoveResponse response;
     *response.mutable_removed_attributes() = makeAttributes(removed.removed);
@@ -1892,7 +1912,7 @@ ImmediateFuture<FSKitRpcChannel::Reply> FSKitRpcChannel::handleRename(
           PathComponent{message.source_name()},
           destinationParent,
           PathComponent{message.destination_name()},
-          ObjectFetchContext::getNullContext())
+          request.context)
       .thenValue([](FSKitDispatcher::RenameRes&& renamed) {
         fskit::rpc::v1::RenameResponse response;
         *response.mutable_moved_attributes() = makeAttributes(renamed.moved);

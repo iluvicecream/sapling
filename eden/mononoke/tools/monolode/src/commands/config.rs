@@ -47,6 +47,9 @@ use crate::deployment::LocalDeployment;
 use crate::json_path::dotted_get;
 use crate::json_path::dotted_set;
 use crate::json_path::key_parts;
+use crate::json_path::path_text;
+use crate::json_path::push_part;
+use crate::json_path::split_pair;
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Commands {
@@ -155,7 +158,7 @@ fn skeleton(target: &Target) -> Result<Value> {
 /// scalar or null stops it: the skeleton cannot say what lives there.
 fn check_key_structure(skeleton: &Value, key: &str) -> Result<()> {
     let mut node = skeleton;
-    for part in &key_parts(key) {
+    for part in &key_parts(key)? {
         match node {
             Value::Object(map) if map.is_empty() => return Ok(()),
             Value::Object(map) => {
@@ -200,8 +203,8 @@ fn deserializes(target: &Target, doc: Value) -> Result<Option<Value>> {
 /// sits in something that deserializes from an empty object.
 fn check_key(target: &Target, doc: &Value, key: &str) -> Result<()> {
     check_key_structure(&skeleton(target)?, key)?;
-    let parts = key_parts(key);
-    let parent = parts[..parts.len() - 1].join(".");
+    let parts = key_parts(key)?;
+    let parent = path_text(&parts[..parts.len() - 1]);
     let last = &parts[parts.len() - 1];
     if let (Ok(index), false) = (last.parse::<usize>(), parent.is_empty())
         && let Ok(Value::Array(items)) = dotted_get(doc, &parent)
@@ -254,23 +257,19 @@ const MAP_PROBE_KEY: &str = "monolode_map_probe";
 /// entries, but reading an absent one would print null for a typo such
 /// as `presets.hgg`.
 fn check_map_entries(target: &Target, doc: &Value, key: &str) -> Result<()> {
-    let parts = key_parts(key);
+    let parts = key_parts(key)?;
     let held = (1..=parts.len())
-        .take_while(|n| dotted_get(doc, &parts[..*n].join(".")).is_ok())
+        .take_while(|n| dotted_get(doc, &path_text(&parts[..*n])).is_ok())
         .count();
     if held == 0 || held == parts.len() {
         return Ok(());
     }
-    let prefix = parts[..held].join(".");
+    let prefix = path_text(&parts[..held]);
     if !matches!(dotted_get(doc, &prefix)?, Value::Object(_) | Value::Null) {
         return Ok(());
     }
     let mut probe = doc.clone();
-    dotted_set(
-        &mut probe,
-        &format!("{prefix}.{MAP_PROBE_KEY}"),
-        Value::Null,
-    )?;
+    dotted_set(&mut probe, &push_part(&prefix, MAP_PROBE_KEY), Value::Null)?;
     match deserializes(target, probe)? {
         Some(_) => Ok(()),
         None => bail!(
@@ -356,7 +355,7 @@ fn keep_inherited(before: &Value, doc: &mut Value, effective: Effective<'_>) -> 
             .iter()
             .try_fold(&mut *doc, |node, key| node.get_mut(key.as_str()))
             .and_then(Value::as_object_mut)
-            .ok_or_else(|| anyhow!("{} is not set in the RepoSpec", parents.join(".")))?
+            .ok_or_else(|| anyhow!("{} is not set in the RepoSpec", path_text(parents)))?
             .insert(field.clone(), value.clone());
     }
     Ok(())
@@ -417,21 +416,20 @@ fn apply_pairs(
     let slots = enum_slots(target);
     let mut applied = Vec::new();
     for pair in pairs {
-        let (key, raw) = pair
-            .split_once('=')
-            .ok_or_else(|| anyhow!("expected key=value, got {pair}"))?;
+        let (key, raw) =
+            split_pair(pair).ok_or_else(|| anyhow!("expected key=value, got {pair}"))?;
         let stored = stored_key(&slots, key)?;
         check_key(target, doc, &stored)?;
         let mut value: Value =
             serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()));
         slots
-            .names_to_numbers(&mut key_parts(&stored), &mut value)
+            .names_to_numbers(&mut key_parts(&stored)?, &mut value)
             .with_context(|| format!("invalid value for {key}"))?;
         let before = doc.clone();
         dotted_set(doc, &stored, value)?;
         check_doc(target, doc).with_context(|| format!("invalid value for {key}: {raw}"))?;
         if let Some(effective) = effective {
-            keep_inherited(&before, doc, effective)?;
+            keep_inherited(&before, doc, effective).with_context(|| format!("setting {key}"))?;
         }
         applied.push(key.to_owned());
     }
@@ -449,7 +447,7 @@ fn enum_slots(target: &Target) -> EnumSlots {
 /// A dotted key as the document stores it: enum map keys given by name
 /// become their numbers.
 fn stored_key(slots: &EnumSlots, key: &str) -> Result<String> {
-    Ok(slots.numeric_key(&key_parts(key))?.join("."))
+    Ok(path_text(&slots.numeric_key(&key_parts(key)?)?))
 }
 
 /// The path of `parts` (a stored key) in `doc`: a number under a list is an
@@ -522,14 +520,6 @@ struct Leaf {
     text: String,
 }
 
-fn join(path: &str, key: &str) -> String {
-    if path.is_empty() {
-        key.to_owned()
-    } else {
-        format!("{path}.{key}")
-    }
-}
-
 /// Flatten a document (or subtree) at `at` into `path = value` leaves.
 fn leaves(
     value: &Value,
@@ -546,7 +536,7 @@ fn leaves(
                 leaves(
                     child,
                     at,
-                    (&path.clone().key(key.clone()), &join(shown, name)),
+                    (&path.clone().key(key.clone()), &push_part(shown, name)),
                     slots,
                     out,
                 );
@@ -652,7 +642,7 @@ pub(crate) fn run(
     command: Commands,
     json_output: bool,
 ) -> Result<()> {
-    let read_manifest = || config::read_json(&deployment.deployment_path());
+    let read_manifest = || config::read_deployment(&deployment.deployment_path());
     match command {
         Commands::Get(args) => {
             let manifest = read_manifest()?;
@@ -723,7 +713,7 @@ pub(crate) fn run(
             } else {
                 for (key, stored) in &keys {
                     let value = dotted_get(&doc, stored).cloned().unwrap_or(Value::Null);
-                    let mut at = key_parts(stored);
+                    let mut at = key_parts(stored)?;
                     let path = config_path(&doc, &at);
                     leaves(&value, &mut at, (&path, key), &slots, &mut out);
                 }
@@ -744,7 +734,10 @@ pub(crate) fn run(
                 bail!("services read the Deployment at startup; restart them instead of --wait");
             }
             let path = target.path(deployment);
-            let mut doc = config::read_json(&path)?;
+            let mut doc = match &target {
+                Target::Deployment => manifest.clone(),
+                Target::Repo(_) => config::read_json(&path)?,
+            };
             let effective = |repo: &str, spec: &Value| -> Result<Value> {
                 let (effective, _) =
                     effective_repo(&deployment.state.deployment, &manifest, repo, spec.clone())
@@ -769,7 +762,7 @@ pub(crate) fn run(
                     // the servers will load.
                     let specs = all_specs(&deployment.config_dir(), &doc)?;
                     config::validate(&doc, &specs)?;
-                    config::write_json_atomic(&path, &doc)?;
+                    config::write_deployment(&path, &doc)?;
                     for key in &applied {
                         println!("set {key} in the Deployment");
                     }
@@ -822,7 +815,10 @@ pub(crate) fn run(
                 if !status.success() {
                     bail!("editor exited with {status}; config unchanged");
                 }
-                let edited = config::read_json(&tmp)?;
+                let edited = match &target {
+                    Target::Deployment => config::read_deployment(&tmp)?,
+                    Target::Repo(_) => config::read_json(&tmp)?,
+                };
                 check_doc(&target, &edited)
                     .context("edited config does not fit its schema; unchanged")?;
                 match &target {
@@ -842,7 +838,10 @@ pub(crate) fn run(
                             .context("edited RepoSpec does not validate; unchanged")?;
                     }
                 }
-                config::write_json_atomic(&path, &edited)?;
+                match &target {
+                    Target::Deployment => config::write_deployment(&path, &edited)?,
+                    Target::Repo(_) => config::write_json_atomic(&path, &edited)?,
+                }
                 println!("config updated and validated");
                 Ok(())
             })();
@@ -968,7 +967,8 @@ mod tests {
         );
         assert!(
             out.iter()
-                .any(|leaf| leaf.shown == "service_groups.local[1]" && leaf.text == "SLAPI_SERVER"),
+                .any(|leaf| leaf.shown == "loading_profiles.local.services[1]"
+                    && leaf.text == "SLAPI_SERVER"),
             "enum values in lists print by name"
         );
     }
@@ -1116,9 +1116,11 @@ mod tests {
             Some(&effective),
         )
         .expect_err("filling the filestore concurrency needs the preset");
+        let err = format!("{err:#}");
+        assert!(err.contains("correct it with `config edit`"), "{err}");
         assert!(
-            format!("{err:#}").contains("correct it with `config edit`"),
-            "{err:#}"
+            err.contains("setting repo_config.filestore.chunk_size"),
+            "the error names the key that needed the repo resolved: {err}"
         );
     }
 
@@ -1151,6 +1153,33 @@ mod tests {
         assert_eq!(dotted_get(&doc, "a.b[1]").unwrap(), &Value::from(2));
         dotted_set(&mut doc, "a.b[0]", Value::from(9)).unwrap();
         assert_eq!(dotted_get(&doc, "a.b.0").unwrap(), &Value::from(9));
+    }
+
+    #[test]
+    fn keys_with_dots_are_set_and_printed_quoted() {
+        let repo = Target::Repo("repo".to_owned());
+        let mut spec = config::hg_repo_spec("repo", 1);
+        let key = r#"repo_config.source_control_service.service_write_restrictions["clusterops.fbservices"].permitted_methods"#;
+        apply_pairs(
+            &repo,
+            &mut spec,
+            &[format!(r#"{key}=["create_bookmark"]"#)],
+            None,
+        )
+        .expect("a quoted key may hold a dot");
+        assert_eq!(
+            spec["repo_config"]["source_control_service"]["service_write_restrictions"]["clusterops.fbservices"]
+                ["permitted_methods"],
+            serde_json::json!(["create_bookmark"])
+        );
+        let printed: Vec<String> = render(&spec, &enum_slots(&repo))
+            .into_iter()
+            .map(|leaf| leaf.shown)
+            .collect();
+        assert!(
+            printed.contains(&format!("{key}[0]")),
+            "the key is printed quoted, as it was given: {printed:?}"
+        );
     }
 
     #[test]
@@ -1187,7 +1216,7 @@ mod tests {
             &mut spec,
             &[
                 "repo_config.lfs.threshold=abc".to_owned(),
-                "repo_config.infinitepush.allow_writes=true".to_owned(),
+                "repo_config.list_keys_patterns_max=5".to_owned(),
             ],
             None,
         )
@@ -1205,7 +1234,7 @@ mod tests {
             &mut spec,
             &[
                 "repo_config.lfs.threshold=1000".to_owned(),
-                "repo_config.infinitepush.allow_writes=true".to_owned(),
+                "repo_config.list_keys_patterns_max=5".to_owned(),
             ],
             None,
         )
@@ -1337,7 +1366,7 @@ mod tests {
         let line = |key: &str| {
             let stored = stored_key(&slots, key).expect("a valid key");
             let value = dotted_get(&effective, &stored).cloned().expect("a set key");
-            let mut at = key_parts(&stored);
+            let mut at = key_parts(&stored).expect("a valid key");
             let path = config_path(&effective, &at);
             let mut out = Vec::new();
             leaves(&value, &mut at, (&path, key), &slots, &mut out);

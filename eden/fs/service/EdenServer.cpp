@@ -3260,6 +3260,7 @@ ImmediateFuture<std::shared_ptr<EdenMount>> EdenServer::mount(
                       edenMount->getCheckoutConfig()->getRepoType(),
                       std::string{basename(
                           edenMount->getCheckoutConfig()->getRepoSource())},
+                      edenMount->getPath().asString(),
                       fsChannel ? fsChannel->getName() : "unknown",
                       std::move(fsTransportName),
                       doTakeover,
@@ -3624,7 +3625,7 @@ folly::coro::now_task<CheckoutResult> EdenServer::co_checkOutRevision(
        root,
        fetchContext = fetchContext.copy(),
        callerName = callerName.str(),
-       checkoutMode]() mutable -> folly::coro::Task<CheckoutResult> {
+       checkoutMode]() mutable -> folly::coro::movable_task<CheckoutResult> {
     co_return co_await mountHandle.getEdenMount().co_checkout(
         mountHandle.getRootInode(),
         root,
@@ -3651,7 +3652,10 @@ shared_ptr<BackingStore> EdenServer::getBackingStore(
   if (type == BackingStoreType::CAS) {
     const auto& casConfig = config.getCasConfig();
     storeName = fmt::format(
-        "{}:{}:{}", name, casConfig.useCase, casConfig.manifestType);
+        "{}:{}:{}",
+        casConfig.manifestDigest,
+        casConfig.useCase,
+        casConfig.manifestType);
   }
   const auto key = std::make_pair(type, std::move(storeName));
   auto lockedStores = backingStores_.wlock();
@@ -4058,7 +4062,7 @@ folly::Future<TakeoverData> EdenServer::startTakeoverShutdown(
 #endif
 }
 
-folly::coro::Task<void> EdenServer::co_waitForInFlightRequests() {
+folly::coro::movable_task<void> EdenServer::co_waitForInFlightRequests() {
   const auto grace =
       serverState_->getEdenConfig()->takeoverRequestGrace.getValue();
   auto refuse =

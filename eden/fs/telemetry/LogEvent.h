@@ -603,6 +603,7 @@ struct FinishedMount : public EdenFSEvent {
   std::string backing_store_type;
   std::string repo_type;
   std::string repo_source;
+  std::string mount_path;
   std::string fs_channel_type;
   std::optional<std::string> fuse_transport;
   bool is_takeover = false;
@@ -615,6 +616,7 @@ struct FinishedMount : public EdenFSEvent {
       std::string backing_store_type,
       std::string repo_type,
       std::string repo_source,
+      std::string mount_path,
       std::string fs_channel_type,
       std::optional<std::string> fuse_transport,
       bool is_takeover,
@@ -625,6 +627,7 @@ struct FinishedMount : public EdenFSEvent {
       : backing_store_type(std::move(backing_store_type)),
         repo_type(std::move(repo_type)),
         repo_source(std::move(repo_source)),
+        mount_path(std::move(mount_path)),
         fs_channel_type(std::move(fs_channel_type)),
         fuse_transport(std::move(fuse_transport)),
         is_takeover(is_takeover),
@@ -637,6 +640,7 @@ struct FinishedMount : public EdenFSEvent {
     event.addString("backing_store_type", backing_store_type);
     event.addString("repo_type", repo_type);
     event.addString("repo_source", repo_source);
+    event.addString("mount_path", mount_path);
     event.addString("fs_channel_type", fs_channel_type);
     if (fuse_transport.has_value()) {
       event.addString("fuse_transport", *fuse_transport);
@@ -957,6 +961,10 @@ struct SilentDaemonExit : public EdenFSEvent {
   std::optional<bool> is_memory_pressure_kill = std::nullopt;
   std::string system_log_check_error_str;
   std::optional<uint64_t> daemon_downtime_s = std::nullopt;
+  // Whether the user had systemd linger when the next daemon started and found
+  // this exit, not when the previous daemon died. The two match unless linger
+  // changed in between, for example on a freshly provisioned host.
+  std::optional<bool> has_linger = std::nullopt;
 
   SilentDaemonExit(
       uint64_t last_daemon_heartbeat,
@@ -964,13 +972,15 @@ struct SilentDaemonExit : public EdenFSEvent {
       uint64_t system_boot_timestamp = 0,
       std::optional<bool> is_memory_pressure_kill = std::nullopt,
       std::string system_log_check_error_str = "",
-      std::optional<uint64_t> daemon_downtime_s = std::nullopt)
+      std::optional<uint64_t> daemon_downtime_s = std::nullopt,
+      std::optional<bool> has_linger = std::nullopt)
       : last_daemon_heartbeat(last_daemon_heartbeat),
         daemon_exit_signal(daemon_exit_signal),
         system_boot_timestamp(system_boot_timestamp),
         is_memory_pressure_kill(is_memory_pressure_kill),
         system_log_check_error_str(std::move(system_log_check_error_str)),
-        daemon_downtime_s(daemon_downtime_s) {}
+        daemon_downtime_s(daemon_downtime_s),
+        has_linger(has_linger) {}
 
   void populate(DynamicEvent& event) const override {
     event.addInt("last_daemon_heartbeat", last_daemon_heartbeat);
@@ -984,6 +994,9 @@ struct SilentDaemonExit : public EdenFSEvent {
     }
     if (daemon_downtime_s.has_value()) {
       event.addInt("daemon_downtime_s", daemon_downtime_s.value());
+    }
+    if (has_linger.has_value()) {
+      event.addBool("has_linger", has_linger.value());
     }
   }
 

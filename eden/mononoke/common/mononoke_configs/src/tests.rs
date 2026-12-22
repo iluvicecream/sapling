@@ -54,6 +54,7 @@ fn empty_configs() -> MononokeConfigs {
         config_store: None,
         repo_config_store: None,
         tier_name: None,
+        settings_service: None,
         repo_handle_event_tx: None,
     }
 }
@@ -619,7 +620,7 @@ fn test_tier_mode_constructs_from_manifest() {
     let store = make_store(&[(TEST_MANIFEST_PATH, manifest_json.as_str())]);
     let rt = test_runtime();
 
-    let cfg = MononokeConfigs::new(TEST_TIER, &store, rt.handle().clone(), None)
+    let cfg = MononokeConfigs::new(TEST_TIER, None, &store, rt.handle().clone(), None)
         .expect("tier mode must construct from the manifest alone");
 
     assert_eq!(
@@ -657,7 +658,7 @@ fn test_tier_mode_fails_closed_on_unparsable_manifest() {
     let store = make_store(&[(TEST_MANIFEST_PATH, manifest_json.as_str())]);
     let rt = test_runtime();
 
-    let result = MononokeConfigs::new(TEST_TIER, &store, rt.handle().clone(), None);
+    let result = MononokeConfigs::new(TEST_TIER, None, &store, rt.handle().clone(), None);
 
     assert!(
         result.is_err(),
@@ -695,7 +696,7 @@ fn test_watcher_bootstrap_serves_manifest_repos_without_a_change() {
     ]);
     let rt = test_runtime();
 
-    let cfg = MononokeConfigs::new(TEST_TIER, &store, rt.handle().clone(), None)
+    let cfg = MononokeConfigs::new(TEST_TIER, None, &store, rt.handle().clone(), None)
         .expect("manifest mode must construct");
 
     // Poll: the bootstrap needs no config fire, only scheduling on the watcher task.
@@ -724,17 +725,17 @@ fn prod_location() -> DeploymentLocation {
 /// A deployment with an SCS server serving `hg` and `git`, and a git server
 /// serving `git`, each with its own legacy tier.
 fn test_deployment() -> repos::Deployment {
-    let repo = |name: &str, repo_id, services: Vec<MononokeService>| repos::DeploymentRepo {
+    let repo = |name: &str, repo_id, profile: &str| repos::DeploymentRepo {
         repo_name: name.to_owned(),
         repo_id,
         spec_path: name.to_owned(),
-        is_deep_sharded: true,
-        services: Some(
-            services
-                .into_iter()
-                .map(|service| (service, true))
-                .collect(),
-        ),
+        loading_profile: profile.to_owned(),
+        ..Default::default()
+    };
+    // Every service that serves a repo deep-shards it.
+    let profile = |services: Vec<MononokeService>| repos::LoadingProfile {
+        deep_sharded: services.clone(),
+        services,
         ..Default::default()
     };
     repos::Deployment {
@@ -757,14 +758,17 @@ fn test_deployment() -> repos::Deployment {
                 },
             ),
         ]),
-        repos: vec![
-            repo("hg", 1, vec![MononokeService::SCS_SERVER]),
-            repo(
-                "git",
-                2,
-                vec![MononokeService::SCS_SERVER, MononokeService::GIT_SERVER],
+        repos: vec![repo("hg", 1, "scs"), repo("git", 2, "scs_git")],
+        loading_profiles: std::collections::BTreeMap::from([
+            ("scs".to_owned(), profile(vec![MononokeService::SCS_SERVER])),
+            (
+                "scs_git".to_owned(),
+                profile(vec![
+                    MononokeService::SCS_SERVER,
+                    MononokeService::GIT_SERVER,
+                ]),
             ),
-        ],
+        ]),
         ..Default::default()
     }
 }
@@ -792,6 +796,53 @@ fn tiered_repo_spec_json(repo_id: i32, repo_name: &str) -> String {
         ..Default::default()
     };
     serde_json::to_string(&spec).expect("RepoSpec serializes")
+}
+
+#[mononoke::test]
+fn test_deployment_mode_resolves_per_service_settings() {
+    let deployment = serde_json::to_string(&test_deployment()).unwrap();
+    let spec = RepoSpec {
+        repo_id: 2,
+        repo_name: "git".to_owned(),
+        tiers: vec!["scs".to_owned(), "gitimport_content".to_owned()],
+        default_commit_identity_scheme: RawCommitIdentityScheme::GIT,
+        repo_config: Some(RawRepoConfig {
+            storage_config: Some(TEST_STORAGE.to_string()),
+            draft_writes: Some(repos::RawPerServiceBool::per_service(
+                repos::RawServiceBools {
+                    others: Some(false),
+                    services: Some([(MononokeService::GIT_SERVER, true)].into()),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let git = serde_json::to_string(&spec).expect("RepoSpec serializes");
+    let hg = tiered_repo_spec_json(1, "hg");
+    let store = make_store(&[
+        (DEPLOYMENT_PATH, deployment.as_str()),
+        ("scm/mononoke/repos/hg", hg.as_str()),
+        ("scm/mononoke/repos/git", git.as_str()),
+    ]);
+    let rt = test_runtime();
+    let draft_writes = |service| {
+        MononokeConfigs::new_from_deployment(
+            &prod_location(),
+            service,
+            &store,
+            rt.handle().clone(),
+            None,
+        )
+        .expect("the service's view loads")
+        .get_or_load_repo_config("git")
+        .expect("git loads")
+        .infinitepush
+        .allow_writes
+    };
+    assert!(draft_writes(MononokeService::GIT_SERVER));
+    assert!(!draft_writes(MononokeService::SCS_SERVER));
 }
 
 #[mononoke::test]
@@ -942,10 +993,7 @@ fn test_deployment_source_keeps_its_legacy_tier() {
     assert_eq!(manifest_source.version().as_deref(), Some("v0"));
 
     // A change to the service's repos is picked up.
-    deployment.repos[0]
-        .services
-        .get_or_insert_default()
-        .insert(MononokeService::GIT_SERVER, true);
+    deployment.repos[0].loading_profile = "scs_git".to_owned();
     publish(&deployment, 1, "v1");
     store.force_update_configs();
     let accepted = manifest_source.get();
@@ -1543,7 +1591,7 @@ fn test_refresh_now_applies_edits_before_returning() {
     // Polled hourly, so only a forced refresh picks the edits up.
     let store = ConfigStore::new(source.clone(), Duration::from_secs(3600), None);
     let rt = test_runtime();
-    let cfg = MononokeConfigs::new(TEST_TIER, &store, rt.handle().clone(), None)
+    let cfg = MononokeConfigs::new(TEST_TIER, None, &store, rt.handle().clone(), None)
         .expect("manifest mode must construct");
     let receiver = Arc::new(CountingReceiver::default());
     cfg.register_for_update(receiver.clone());
@@ -1616,7 +1664,7 @@ fn test_refresh_now_reports_an_edit_it_could_not_apply() {
     // Polled hourly, so only a forced refresh picks the edits up.
     let store = ConfigStore::new(source.clone(), Duration::from_secs(3600), None);
     let rt = test_runtime();
-    let cfg = MononokeConfigs::new(TEST_TIER, &store, rt.handle().clone(), None)
+    let cfg = MononokeConfigs::new(TEST_TIER, None, &store, rt.handle().clone(), None)
         .expect("manifest mode must construct");
     let acl = |cfg: &MononokeConfigs| {
         cfg.repo_configs()

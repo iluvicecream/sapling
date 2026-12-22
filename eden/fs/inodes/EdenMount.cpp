@@ -955,7 +955,8 @@ ImmediateFuture<SetPathObjectIdResultAndTimes> EdenMount::setPathsToObjectIds(
                              [ctx,
                               treeInode = std::move(targetTreeInode),
                               tree = std::move(incomingTree)]()
-                                 -> folly::coro::Task<CheckoutSubtreeResult> {
+                                 -> folly::coro::movable_task<
+                                     CheckoutSubtreeResult> {
                                co_return co_await treeInode->co_checkout(
                                    ctx.get(), nullptr, tree);
                              })
@@ -966,7 +967,7 @@ ImmediateFuture<SetPathObjectIdResultAndTimes> EdenMount::setPathsToObjectIds(
               // @lint-ignore CLANGTIDY
               // facebook-folly-coro-return-captures-local-var
               return folly::coro::co_invoke(
-                         [ctx]() -> folly::coro::Task<
+                         [ctx]() -> folly::coro::movable_task<
                                      std::vector<CheckoutConflict>> {
                            co_return co_await ctx->co_flush();
                          })
@@ -1582,7 +1583,7 @@ ImmediateFuture<InodePtr> EdenMount::getInodeSlow(
   return ImmediateFuture{
       // @lint-ignore CLANGTIDY facebook-folly-coro-return-captures-local-var
       folly::coro::co_invoke(
-          [this](auto&&... args) -> folly::coro::Task<InodePtr> {
+          [this](auto&&... args) -> folly::coro::movable_task<InodePtr> {
             co_return co_await co_getInodeSlow(
                 std::forward<decltype(args)>(args)...);
           },
@@ -1652,7 +1653,7 @@ ImmediateFuture<VirtualInode> EdenMount::getVirtualInode(
   return ImmediateFuture{
       // @lint-ignore CLANGTIDY facebook-folly-coro-return-captures-local-var
       folly::coro::co_invoke(
-          [this](auto&&... args) -> folly::coro::Task<VirtualInode> {
+          [this](auto&&... args) -> folly::coro::movable_task<VirtualInode> {
             co_return co_await co_getVirtualInode(
                 std::forward<decltype(args)>(args)...);
           },
@@ -2129,16 +2130,14 @@ folly::coro::now_task<CheckoutResult> EdenMount::co_checkout(
     XLOG(DBG7, "Checkout: getRoots");
     auto [fromTreeRes, toTreeRes] = co_await folly::coro::collectAll(
         folly::coro::co_invoke(
-            [this,
-             oldParent,
-             ctx]() -> folly::coro::Task<ObjectStore::GetRootTreeResult> {
+            [this, oldParent, ctx]()
+                -> folly::coro::movable_task<ObjectStore::GetRootTreeResult> {
               co_return co_await objectStore_->co_getRootTree(
                   oldParent, ctx->getFetchContext());
             }),
         folly::coro::co_invoke(
-            [this,
-             snapshotId,
-             ctx]() -> folly::coro::Task<ObjectStore::GetRootTreeResult> {
+            [this, snapshotId, ctx]()
+                -> folly::coro::movable_task<ObjectStore::GetRootTreeResult> {
               co_return co_await objectStore_->co_getRootTree(
                   snapshotId, ctx->getFetchContext());
             }));
@@ -3104,6 +3103,7 @@ folly::Future<folly::Unit> EdenMount::takeoverFsKit(
             EdenDispatcherFactory::makeFSKitDispatcher(this),
             serverState_->getProcessInfoCache(),
             getEdenConfig()->fskitRpcPeerTimeout.getValue(),
+            getEdenConfig()->fskitNumDispatcherThreads.getValue(),
             getEdenConfig()->maxFsChannelInflightRequests.getValue(),
             FSKitRpcChannel::TakeoverState{
                 takeoverData.protocolVersion,
@@ -3149,16 +3149,17 @@ folly::Future<folly::Unit> EdenMount::takeoverNfs(NfsChannelData takeoverData) {
   try {
     beginMount().setValue();
 
+    auto self = shared_from_this();
     return makeNfsChannel(this, std::move(takeoverData.nfsdSocketFd))
-        .thenValue([this](NfsServer::NfsMountInfo mountInfo) {
+        .thenValue([self](NfsServer::NfsMountInfo mountInfo) {
           auto& channel = mountInfo.nfsd;
 
           auto stopFuture = channel->getStopFuture();
-          this->setChannel(std::move(channel));
-          this->fsChannelInitSuccessful(std::move(stopFuture));
+          self->setChannel(std::move(channel));
+          self->fsChannelInitSuccessful(std::move(stopFuture));
         })
-        .thenError([this](auto&& err) {
-          this->transitionToFsChannelInitializationErrorState();
+        .thenError([self = std::move(self)](auto&& err) {
+          self->transitionToFsChannelInitializationErrorState();
           return folly::makeFuture<folly::Unit>(std::move(err));
         });
   } catch (const std::exception& err) {

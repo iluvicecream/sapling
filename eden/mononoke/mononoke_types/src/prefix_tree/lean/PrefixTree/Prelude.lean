@@ -13,13 +13,15 @@ import PrefixTree.Funs
 namespace Mononoke.PrefixTreeProof
 
 open Aeneas Aeneas.Std AllocModels mononoke_types
-open _root_.alloc.collections.btree.map
+open Aeneas.Std.alloc.collections.btree.map
 
 abbrev Tree := prefix_tree.PrefixTree
 abbrev Edge (V : Type) := U8 × Tree V
 abbrev ChildMap (V : Type) := BTreeMap U8 (Tree V) Global
 abbrev allocatorClone := mononoke_types.alloc.alloc.Global.Insts.CoreAllocAllocatorClone
 abbrev treeDefault (V : Type) := prefix_tree.PrefixTree.Insts.CoreDefaultDefault V
+
+export prefix_tree (common_prefix)
 
 namespace Tree
 export prefix_tree.PrefixTree (mk)

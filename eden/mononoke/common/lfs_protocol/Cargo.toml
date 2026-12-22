@@ -9,11 +9,11 @@ license = "GPLv2+"
 
 [dependencies]
 anyhow = "1.0.105"
-faster-hex = "2.0.0"
+faster-hex = "2.1.0"
 http = "1.6.0"
 mime = "0.3.18"
 quickcheck = "1.1"
-serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 
 [dev-dependencies]
 assert_matches = "1.5"

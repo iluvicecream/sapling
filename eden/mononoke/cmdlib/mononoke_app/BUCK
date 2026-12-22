@@ -21,6 +21,7 @@ rust_library(
         []
         if rust_oss.is_oss_build()
         else [
+            "//common/rust/shed/stats/facebook:stats_facebook",
             "//eden/mononoke/metaconfig/facebook/repo_entity:metaconfig_repo_entity",
         ]
     ),
@@ -35,11 +36,13 @@ rust_library(
             "fbsource//third-party/rust:hex",
             "fbsource//third-party/rust:itertools",
             "fbsource//third-party/rust:regex",
+            "fbsource//third-party/rust:scopeguard",
             "fbsource//third-party/rust:serde",
             "fbsource//third-party/rust:serde_json",
             "fbsource//third-party/rust:sha2",
             "fbsource//third-party/rust:strum",
             "fbsource//third-party/rust:tokio",
+            "fbsource//third-party/rust:tokio-util",
             "fbsource//third-party/rust:tracing",
             "//common/rust/gflags:gflags",
             "//common/rust/ratelim:ratelim",

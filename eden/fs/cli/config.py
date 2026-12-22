@@ -56,11 +56,12 @@ from eden.thrift.client import EdenNotRunningError
 from filelock import BaseFileLock, FileLock
 from thrift.python.exceptions import TransportError
 
-from . import configinterpolator, configutil, telemetry, util, version
+from . import configinterpolator, configutil, error_report, telemetry, util, version
 
 if sys.platform == "win32":
     from .file_handler_tools import WinFileHandlerReleaser
 from .util import (
+    CAS_REPO_TYPE,
     CLONE_SUCCEEDED,
     FSKIT_MOUNT_PROTOCOL_STRING,
     FUSE_MOUNT_PROTOCOL_STRING,
@@ -116,6 +117,7 @@ DEFAULT_REVISION = {  # supported repo name -> default bookmark
     "recas": "",
     "hg": "first(present(master) + .)",
     "filteredhg": "first(present(master) + .)",
+    CAS_REPO_TYPE: "",
     "http": "",
 }
 
@@ -197,6 +199,12 @@ class CheckoutConfigCorruptedError(Exception):
     pass
 
 
+class CasConfig(typing.NamedTuple):
+    manifest_digest: str = ""
+    use_case: str = ""
+    manifest_type: str = ""
+
+
 class CheckoutConfig(typing.NamedTuple):
     """Configuration for an EdenFS checkout. A checkout stores its config in config.toml
     it its state directory (.eden/clients/<checkout_name>/config.toml)
@@ -217,7 +225,7 @@ class CheckoutConfig(typing.NamedTuple):
       and the values are target path for corresponding symlink.
     """
 
-    backing_repo: Path
+    backing_repo: Optional[Path]
     scm_type: str
     guid: str
     mount_protocol: str
@@ -230,6 +238,7 @@ class CheckoutConfig(typing.NamedTuple):
     use_write_back_cache: bool
     inode_catalog_type: Optional[str]
     off_mount_repo_dir: bool
+    cas: CasConfig | None = None
 
 
 class ListMountInfo(typing.NamedTuple):
@@ -660,7 +669,7 @@ class EdenInstance(AbstractEdenInstance):
 
     def get_checkout_info(
         self, path: Union[Path, str]
-    ) -> "collections.OrderedDict[str, Union[str, bool]]":
+    ) -> "collections.OrderedDict[str, Union[str, bool, None]]":
         """
         Given a path to a checkout, return a dictionary containing diagnostic
         information about it.
@@ -672,7 +681,7 @@ class EdenInstance(AbstractEdenInstance):
 
     def get_checkout_info_from_checkout(
         self, checkout: "EdenCheckout"
-    ) -> "collections.OrderedDict[str, Union[str, bool]]":
+    ) -> "collections.OrderedDict[str, Union[str, bool, None]]":
         checkout_config = checkout.get_config()
 
         error = None
@@ -689,7 +698,12 @@ class EdenInstance(AbstractEdenInstance):
                 ("state_dir", str(checkout.state_dir)),
                 ("mount_protocol", checkout_config.mount_protocol),
                 ("case_sensitive", checkout_config.case_sensitive),
-                ("backing_repo", str(checkout.get_backing_repo_path())),
+                (
+                    "backing_repo",
+                    str(checkout_config.backing_repo)
+                    if checkout_config.backing_repo is not None
+                    else None,
+                ),
                 ("home_dir", str(self.home_dir)),
             ]
         )
@@ -731,9 +745,7 @@ class EdenInstance(AbstractEdenInstance):
             # this line is for pyre :(
             raw_backing_repo = thrift_mount.backingRepoPath
             backing_repo = (
-                Path(os.fsdecode(raw_backing_repo))
-                if raw_backing_repo is not None
-                else None
+                Path(os.fsdecode(raw_backing_repo)) if raw_backing_repo else None
             )
 
             mount_points[path] = ListMountInfo(
@@ -818,6 +830,8 @@ Do you want to run `eden mount %s` instead?"""
                 )
                 filtered_root_id = util.create_filtered_rootid(snapshot_id, filter_id)
                 checkout.save_snapshot(filtered_root_id)
+            elif checkout_config.scm_type == CAS_REPO_TYPE:
+                checkout.save_snapshot(util.create_caf_rootid(snapshot_id))
             else:
                 checkout.save_snapshot(snapshot_id.encode())
         else:
@@ -996,6 +1010,8 @@ Do you want to run `eden mount %s` instead?"""
         else:
             from . import hg_util
 
+            if config.backing_repo is None:
+                raise RuntimeError("checkout has no backing repository")
             return hg_util.get_filter_id(commit_id, filter_paths, config.backing_repo)
 
     def _post_clone_checkout_setup(
@@ -1078,6 +1094,7 @@ Do you want to run `eden mount %s` instead?"""
                 print_stderr(
                     f"ERROR: Mount point in use! {path} is already mounted by EdenFS."
                 )
+                error_report.record(f"{path} is already mounted by EdenFS")
                 return 1
             raise
 
@@ -1656,8 +1673,6 @@ class EdenCheckout:
         redirections = {k: str(v) for k, v in checkout_config.redirections.items()}
         config_data = {
             "repository": {
-                # TODO: replace is needed to workaround a bug in toml
-                "path": str(checkout_config.backing_repo).replace("\\", "/"),
                 "type": checkout_config.scm_type,
                 "guid": checkout_config.guid,
                 "protocol": checkout_config.mount_protocol,
@@ -1672,6 +1687,24 @@ class EdenCheckout:
                 "active": checkout_config.active_prefetch_profiles,
             },
         }
+
+        if checkout_config.scm_type != CAS_REPO_TYPE:
+            if checkout_config.backing_repo is None:
+                raise RuntimeError("checkout has no backing repository")
+            # TODO: replace is needed to workaround a bug in toml
+            config_data["repository"]["path"] = str(
+                checkout_config.backing_repo
+            ).replace("\\", "/")
+
+        if (
+            checkout_config.scm_type == CAS_REPO_TYPE
+            and checkout_config.cas is not None
+        ):
+            config_data[CAS_REPO_TYPE] = {
+                "manifest-digest": checkout_config.cas.manifest_digest,
+                "use-case": checkout_config.cas.use_case,
+                "manifest-type": checkout_config.cas.manifest_type,
+            }
 
         util.write_file_atomically(
             self._config_path(), toml.dumps(config_data).encode()
@@ -1824,8 +1857,30 @@ class EdenCheckout:
                     "Use Legacy on Linux and MacOS."
                 )
 
+        cas = None
+        if scm_type == CAS_REPO_TYPE:
+            cas_section = config.get(CAS_REPO_TYPE, {})
+            if not isinstance(cas_section, dict):
+                raise CheckoutConfigCorruptedError(
+                    f"{config_path} has an invalid [{CAS_REPO_TYPE}] section"
+                )
+            cas_fields: dict[str, str] = {}
+            for key in ("manifest-digest", "use-case", "manifest-type"):
+                value = cas_section.get(key)
+                if not isinstance(value, str) or not value:
+                    raise CheckoutConfigCorruptedError(
+                        f"{config_path} has invalid value in "
+                        f"[{CAS_REPO_TYPE}] for {key}: {value} (non-empty string expected)"
+                    )
+                cas_fields[key] = value
+            cas = CasConfig(
+                manifest_digest=cas_fields["manifest-digest"],
+                use_case=cas_fields["use-case"],
+                manifest_type=cas_fields["manifest-type"],
+            )
+
         return CheckoutConfig(
-            backing_repo=Path(get_field("path")),
+            backing_repo=None if scm_type == CAS_REPO_TYPE else Path(get_field("path")),
             scm_type=scm_type,
             guid=guid,
             case_sensitive=case_sensitive,
@@ -1840,6 +1895,7 @@ class EdenCheckout:
             use_write_back_cache=use_write_back_cache,
             inode_catalog_type=inode_catalog_type,
             off_mount_repo_dir=off_mount_repo_dir,
+            cas=cas,
         )
 
     def parse_snapshot_component(self, buf: bytes) -> Tuple[str, Optional[bytes]]:
@@ -1857,11 +1913,14 @@ class EdenCheckout:
         )
 
     def get_backing_repo(self) -> util.HgRepo:
-        repo_path = self.get_config().backing_repo
+        repo_path = self.get_backing_repo_path()
         return self.instance.get_hg_repo(repo_path)
 
     def get_backing_repo_path(self) -> Path:
-        return self.get_config().backing_repo
+        repo_path = self.get_config().backing_repo
+        if repo_path is None:
+            raise RuntimeError("checkout has no backing repository")
+        return repo_path
 
     def migrate_mount_protocol(self, new_mount_protocol: str) -> None:
         """
@@ -1974,6 +2033,8 @@ def parse_snapshot_component(buf: bytes, scm_type: str) -> Tuple[str, Optional[b
         encoded_hash = buf[varint_len:filter_offset]
         filter_bytes = buf[filter_offset:]
         decoded_hash = encoded_hash.decode()
+    elif scm_type == CAS_REPO_TYPE:
+        decoded_hash = f"{CAS_REPO_TYPE}:{buf.hex()}"
     else:
         decoded_hash = buf.decode()
 
@@ -2413,6 +2474,8 @@ def get_repo_info(
             if backing_store_type != checkout_config.scm_type:
                 checkout_config = checkout_config._replace(scm_type=backing_store_type)
 
+        if checkout_config.backing_repo is None:
+            raise util.RepoError("EdenFS mount has no backing repository")
         repo = util.get_repo(str(checkout_config.backing_repo), backing_store_type)
         if repo is None:
             raise util.RepoError(
@@ -2477,10 +2540,8 @@ def create_checkout_config(
             "Use Legacy on Linux and MacOS."
         )
 
-    # This is a valid repository path.
-    # Prepare a CheckoutConfig object for it.
     repo_config = CheckoutConfig(
-        backing_repo=Path(repo.source),
+        backing_repo=None if repo.type == CAS_REPO_TYPE else Path(repo.source),
         scm_type=repo.type,
         guid=str(uuid.uuid4()),
         mount_protocol=mount_protocol,
@@ -2493,6 +2554,9 @@ def create_checkout_config(
         use_write_back_cache=False,
         inode_catalog_type=overlay_type,
         off_mount_repo_dir=off_mount_repo_dir,
+        cas=CasConfig(manifest_digest=repo.source)
+        if repo.type == CAS_REPO_TYPE
+        else None,
     )
 
     return repo_config

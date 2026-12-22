@@ -23,8 +23,8 @@ packblob = { version = "0.1.0", path = "../../blobstore/packblob" }
 rand = "0.10.3"
 regex = "1.13.2"
 scuba_ext = { version = "0.1.0", path = "../../common/scuba_ext" }
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
-tracing = { version = "0.1.44", features = ["attributes", "valuable"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 
 [dev-dependencies]
 mononoke_macros = { version = "0.1.0", path = "../../common/mononoke_macros" }

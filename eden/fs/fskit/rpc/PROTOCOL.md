@@ -64,7 +64,8 @@ three size limits. The mount fails when this exchange cannot complete.
 ## Session core
 
 `FSKitRpcChannel` owns one connected stream socket, a single framing reader,
-and sixteen dispatch workers, the same count as FuseChannel. Once
+and `fskit:num-dispatcher-threads` dispatch workers (16 by default, as for
+FUSE). Once
 `fschannel:max-inflight-requests` requests (80 or more) are unanswered, it
 holds the next request it reads and reads nothing behind it until one of them
 finishes. A request that waits on a fetch holds no worker. Its reply is
@@ -84,7 +85,9 @@ invalidation and sends ordered notification batches promptly from a dedicated
 flush thread — delivery latency is the extension's cache-staleness window, so
 batches do not wait for a `completeInvalidations()` fence. The extension processes
 those batches on one serial queue and sends the highest-contiguous-sequence ACK
-only after every affected live item has completed `setCacheState(.revoke)`.
+only after `setCacheState` has completed for every affected live item. The
+action is `.invalidate` for a directory or a regular file and `.revoke` for any
+other item.
 `completeInvalidations()` waits for that ACK, and a disconnect fails outstanding
 fences rather than treating unsent or unobserved invalidations as complete. A
 fence left unacknowledged for `fskit:rpc-peer-timeout` (one minute by default)
@@ -99,14 +102,6 @@ The extension takes no part in a graceful restart, and the RPC protocol has no
 message for one. The daemons negotiate FSKit takeover in their takeover
 capability exchange, and a receiving daemon without it is refused before
 shutdown begins.
-
-Takeover requires the extension to advertise mutation deadlines (feature bit
-2) at Hello. On requests that write file data or change metadata or names,
-the extension sends its reply deadline in `start_deadline_uptime_nanos`,
-using the shared macOS uptime clock (`CLOCK_UPTIME_RAW`). If that deadline
-has passed when the daemon dispatches the request, it replies with
-`ETIMEDOUT` before starting the mutation. This covers requests left in the
-socket or the old reader's buffer. A mutation already in progress can finish.
 
 The old daemon's reader stops before the first byte of a frame. It looks for
 the stop before every frame, so an extension that keeps sending cannot keep it

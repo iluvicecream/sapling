@@ -18,7 +18,6 @@
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
 #include <algorithm>
 #include <array>
@@ -42,6 +41,8 @@
 #include "eden/fs/fskit/rpc/FSKitRpcChannel.h"
 #include "eden/fs/fskit/rpc/FSKitRpcProtocol.h"
 #include "eden/fs/inodes/InodeMetadata.h"
+#include "eden/fs/store/ImportPriority.h"
+#include "eden/fs/store/ObjectFetchContext.h"
 #include "eden/fs/takeover/TakeoverData.h"
 #include "eden/fs/telemetry/EdenStats.h"
 
@@ -81,8 +82,12 @@ class MetadataDispatcher final : public FSKitDispatcher {
 
   ImmediateFuture<struct stat> getattr(
       InodeNumber ino,
-      const ObjectFetchContextPtr& /*context*/) override {
+      const ObjectFetchContextPtr& context) override {
     std::unique_lock lock{mutex_};
+    getattrFetch_ = FetchInfo{
+        context->getCause(),
+        context->getPriority(),
+        std::string{context->getCauseDetail().value_or("")}};
     getattrThreads_.push_back(folly::getCurrentThreadName().value_or(""));
     if (ino == InodeNumber{kBlockedInode}) {
       blockedGetattrsCondition_.wait(
@@ -227,14 +232,6 @@ class MetadataDispatcher final : public FSKitDispatcher {
   std::string contents() {
     std::lock_guard guard{mutex_};
     return contents_;
-  }
-
-  ImmediateFuture<folly::Unit>
-  fsync(InodeNumber ino, bool, const ObjectFetchContextPtr&) override {
-    if (ino != InodeNumber{42}) {
-      throw std::system_error(ENOENT, std::generic_category());
-    }
-    return folly::unit;
   }
 
   ImmediateFuture<CreateRes> create(
@@ -494,6 +491,18 @@ class MetadataDispatcher final : public FSKitDispatcher {
     return unlinks_;
   }
 
+  struct FetchInfo {
+    ObjectFetchContext::Cause cause;
+    ImportPriority priority;
+    std::string detail;
+  };
+
+  // What the last getattr() was asked to fetch with.
+  std::optional<FetchInfo> getattrFetch() {
+    std::lock_guard guard{mutex_};
+    return getattrFetch_;
+  }
+
   // The name of the thread that made each getattr() call, in order.
   std::vector<std::string> getattrThreads() {
     std::lock_guard guard{mutex_};
@@ -643,6 +652,7 @@ class MetadataDispatcher final : public FSKitDispatcher {
   ReaddirRes lastReaddirPage_{{}, 0, false};
   size_t lastReaddirPageSize_{0};
   std::mutex mutex_;
+  std::optional<FetchInfo> getattrFetch_;
   std::vector<std::string> getattrThreads_;
   std::condition_variable reclaimedCondition_;
   std::condition_variable blockedGetattrsCondition_;
@@ -764,6 +774,7 @@ class FSKitRpcChannelTest : public ::testing::Test {
         std::move(dispatcher),
         std::make_shared<ProcessInfoCache>(),
         peerTimeout_,
+        dispatchThreads_,
         maximumInFlightRequests_));
     clientSocket_ = folly::File{sockets[1], true};
     stopFuture_.emplace(channel_->initialize().get());
@@ -804,6 +815,7 @@ class FSKitRpcChannelTest : public ::testing::Test {
         std::move(dispatcher),
         std::make_shared<ProcessInfoCache>(),
         peerTimeout_,
+        dispatchThreads_,
         maximumInFlightRequests_,
         FSKitRpcChannel::TakeoverState{
             takeoverData.protocolVersion,
@@ -895,9 +907,7 @@ class FSKitRpcChannelTest : public ::testing::Test {
     fskit::rpc::v1::HelloRequest hello;
     hello.set_minimum_version(1);
     hello.set_maximum_version(1);
-    hello.set_features(
-        fskit::rpc::kFeatureInvalidationAcks |
-        fskit::rpc::kFeatureMutationDeadlines);
+    hello.set_features(fskit::rpc::kFeatureInvalidationAcks);
     hello.set_maximum_frame_bytes(fskit::rpc::kMaximumFrameBytes);
     hello.set_maximum_read_bytes(fskit::rpc::kMaximumReadBytes);
     hello.set_maximum_write_bytes(fskit::rpc::kMaximumWriteBytes);
@@ -931,6 +941,7 @@ class FSKitRpcChannelTest : public ::testing::Test {
   }
 
   std::chrono::nanoseconds peerTimeout_{1min};
+  size_t dispatchThreads_{16};
   // More than any test keeps in flight, unless its fixture lowers it.
   size_t maximumInFlightRequests_{128};
   folly::File clientSocket_;
@@ -953,6 +964,13 @@ class FSKitRpcChannelTimeoutTest : public FSKitRpcChannelTest {
 };
 
 // A configured limit of zero selects the 80-request minimum.
+class FSKitRpcChannelOneDispatchThreadTest : public FSKitRpcChannelTest {
+ protected:
+  FSKitRpcChannelOneDispatchThreadTest() {
+    dispatchThreads_ = 1;
+  }
+};
+
 class FSKitRpcChannelLimitTest : public FSKitRpcChannelTest {
  protected:
   FSKitRpcChannelLimitTest() {
@@ -989,10 +1007,7 @@ TEST_F(FSKitRpcChannelTest, fragmentedHelloNegotiatesVersionAndLimits) {
   EXPECT_EQ(fskit::rpc::kMaximumFrameBytes, hello.maximum_frame_bytes());
   EXPECT_EQ(fskit::rpc::kMaximumReadBytes, hello.maximum_read_bytes());
   EXPECT_EQ(fskit::rpc::kMaximumWriteBytes, hello.maximum_write_bytes());
-  EXPECT_EQ(
-      fskit::rpc::kFeatureInvalidationAcks |
-          fskit::rpc::kFeatureMutationDeadlines,
-      hello.features());
+  EXPECT_EQ(fskit::rpc::kFeatureInvalidationAcks, hello.features());
 }
 
 TEST_F(FSKitRpcChannelTest, coalescedPipelinedPingsUseRequestIds) {
@@ -1323,6 +1338,51 @@ TEST_F(FSKitRpcChannelTest, metadataOperationsAndBatchedReclaim) {
   EXPECT_TRUE(dispatcher_->waitForReclaim(42, 1));
 }
 
+TEST_F(FSKitRpcChannelTest, requestsFetchAsTheFileSystem) {
+  completeHello();
+  const auto expectFetch = [&](std::string_view detail) {
+    const auto fetch = dispatcher_->getattrFetch();
+    ASSERT_TRUE(fetch.has_value());
+    EXPECT_EQ(ObjectFetchContext::Cause::Fs, fetch->cause);
+    EXPECT_EQ(kDefaultFsImportPriority, fetch->priority);
+    EXPECT_EQ(detail, fetch->detail);
+  };
+
+  fskit::rpc::v1::GetAttributesRequest getattrRequest;
+  getattrRequest.set_inode(1);
+  writeAll(
+      clientSocket_.fd(),
+      makeFrame(
+          fskit::rpc::Opcode::GetAttributes,
+          10,
+          getattrRequest.SerializeAsString()));
+  ASSERT_EQ(0, readResponse(clientSocket_.fd()).header.error);
+  ASSERT_NO_FATAL_FAILURE(expectFetch("fskit_getattr"));
+
+  fskit::rpc::v1::ReadRequest readRequest;
+  readRequest.set_inode(42);
+  readRequest.set_size(5);
+  readRequest.set_requested_attributes(1);
+  writeAll(
+      clientSocket_.fd(),
+      makeFrame(fskit::rpc::Opcode::Read, 11, readRequest.SerializeAsString()));
+  ASSERT_EQ(0, readResponse(clientSocket_.fd()).header.error);
+  ASSERT_NO_FATAL_FAILURE(expectFetch("fskit_read"));
+
+  fskit::rpc::v1::WriteRequest writeRequest;
+  writeRequest.set_inode(42);
+  writeRequest.set_requested_attributes(1);
+  writeAll(
+      clientSocket_.fd(),
+      makeFrame(
+          fskit::rpc::Opcode::Write,
+          12,
+          writeRequest.SerializeAsString(),
+          "bye"));
+  ASSERT_EQ(0, readResponse(clientSocket_.fd()).header.error);
+  ASSERT_NO_FATAL_FAILURE(expectFetch("fskit_write"));
+}
+
 TEST_F(FSKitRpcChannelTest, lookupOfMissingNameRepliesEnoent) {
   completeHello();
 
@@ -1505,6 +1565,28 @@ TEST_F(FSKitRpcChannelTest, dispatchCountsReadyAndPendingResults) {
   }
 }
 
+TEST_F(FSKitRpcChannelOneDispatchThreadTest, requestsWaitForTheOneThread) {
+  completeHello();
+  fskit::rpc::v1::GetAttributesRequest blocked;
+  blocked.set_inode(kBlockedInode);
+  writeAll(
+      clientSocket_.fd(),
+      makeFrame(
+          fskit::rpc::Opcode::GetAttributes, 10, blocked.SerializeAsString()));
+  fskit::rpc::v1::GetAttributesRequest ready;
+  ready.set_inode(1);
+  writeAll(
+      clientSocket_.fd(),
+      makeFrame(
+          fskit::rpc::Opcode::GetAttributes, 11, ready.SerializeAsString()));
+
+  // The first request holds the only thread.
+  EXPECT_FALSE(isReadable(clientSocket_.fd(), 100ms));
+  dispatcher_->releaseBlockedGetattrs();
+  EXPECT_EQ(0, readResponse(clientSocket_.fd()).header.error);
+  EXPECT_EQ(0, readResponse(clientSocket_.fd()).header.error);
+}
+
 TEST_F(FSKitRpcChannelTest, pendingFailuresBecomeErrorReplies) {
   completeHello();
   fskit::rpc::v1::GetAttributesRequest getattrRequest;
@@ -1599,9 +1681,15 @@ TEST_F(FSKitRpcChannelTest, pendingReadLinkStatsAfterTheTarget) {
   // The getattr waits for the readlink.
   ASSERT_TRUE(dispatcher_->waitForPendingCalls(1));
   EXPECT_FALSE(dispatcher_->waitForPendingCalls(2, 250ms));
+  EXPECT_FALSE(dispatcher_->getattrFetch().has_value());
 
   dispatcher_->completePendingCall(0);
   ASSERT_TRUE(dispatcher_->waitForPendingCalls(2));
+  const auto fetch = dispatcher_->getattrFetch();
+  ASSERT_TRUE(fetch.has_value());
+  EXPECT_EQ(ObjectFetchContext::Cause::Fs, fetch->cause);
+  EXPECT_EQ(kDefaultFsImportPriority, fetch->priority);
+  EXPECT_EQ("fskit_readlink", fetch->detail);
   dispatcher_->completePendingCall(1);
 
   ASSERT_TRUE(isReadable(clientSocket_.fd(), 10s));
@@ -2624,18 +2712,6 @@ TEST_F(FSKitRpcChannelTest, fileDataOperationsReturnPostAttributes) {
   ASSERT_TRUE(attrlessResponse.ParseFromString(attrlessFrame.payload));
   EXPECT_EQ("byelo", attrlessFrame.raw);
   EXPECT_FALSE(attrlessResponse.has_attributes());
-
-  fskit::rpc::v1::FsyncRequest fsyncRequest;
-  fsyncRequest.set_inode(42);
-  fsyncRequest.set_data_only(true);
-  writeAll(
-      clientSocket_.fd(),
-      makeFrame(
-          fskit::rpc::Opcode::Fsync, 14, fsyncRequest.SerializeAsString()));
-  auto fsyncFrame = readResponse(clientSocket_.fd());
-  ASSERT_EQ(0, fsyncFrame.header.error);
-  fskit::rpc::v1::FsyncResponse fsyncResponse;
-  ASSERT_TRUE(fsyncResponse.ParseFromString(fsyncFrame.payload));
 }
 
 TEST_F(FSKitRpcChannelTest, largeWriteSentInPiecesReachesTheDispatcherIntact) {
@@ -3293,45 +3369,6 @@ TEST_F(FSKitRpcChannelTest, handOffCarriesUnreadFramesToTheNextChannel) {
   // Nothing was served twice: the next answer is to the next request.
   writeAll(clientSocket_.fd(), makeFrame(fskit::rpc::Opcode::Ping, 5));
   EXPECT_EQ(5, readResponse(clientSocket_.fd()).header.requestId);
-}
-
-TEST_F(FSKitRpcChannelTest, takeoverNeedsClientMutationDeadlines) {
-  fskit::rpc::v1::HelloRequest hello;
-  ASSERT_TRUE(hello.ParseFromString(helloPayload()));
-  hello.set_features(fskit::rpc::kFeatureInvalidationAcks);
-  writeAll(
-      clientSocket_.fd(),
-      makeFrame(fskit::rpc::Opcode::Hello, 1, hello.SerializeAsString()));
-  ASSERT_EQ(0, readResponse(clientSocket_.fd()).header.error);
-  EXPECT_FALSE(channel_->takeoverStop());
-}
-
-TEST_F(FSKitRpcChannelTest, handOffSkipsAnExpiredRename) {
-  completeHello();
-  ASSERT_TRUE(channel_->takeoverStop());
-  FSKitChannelData takeoverData;
-  ASSERT_NO_FATAL_FAILURE(handOff(takeoverData));
-
-  fskit::rpc::v1::RenameRequest rename;
-  rename.set_source_parent_inode(1);
-  rename.set_source_name("child");
-  rename.set_destination_parent_inode(1);
-  rename.set_destination_name("renamed");
-  rename.set_start_deadline_uptime_nanos(
-      clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
-  writeAll(
-      clientSocket_.fd(),
-      makeFrame(fskit::rpc::Opcode::Rename, 2, rename.SerializeAsString()));
-  resumeFromTakeover(std::move(takeoverData));
-  EXPECT_EQ(ETIMEDOUT, readResponse(clientSocket_.fd()).header.error);
-  EXPECT_EQ(0, dispatcher_->renames());
-
-  rename.set_start_deadline_uptime_nanos(std::numeric_limits<uint64_t>::max());
-  writeAll(
-      clientSocket_.fd(),
-      makeFrame(fskit::rpc::Opcode::Rename, 3, rename.SerializeAsString()));
-  EXPECT_EQ(0, readResponse(clientSocket_.fd()).header.error);
-  EXPECT_EQ(1, dispatcher_->renames());
 }
 
 TEST_F(FSKitRpcChannelTest, frameOfTheMaximumSizeStartsInTheUnreadBytes) {

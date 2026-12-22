@@ -15,6 +15,7 @@ use anyhow::Ok;
 use anyhow::Result;
 use anyhow::bail;
 use arc_swap::ArcSwap;
+use async_trait::async_trait;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 
@@ -24,8 +25,16 @@ pub use crate::slot::RepoSlot;
 
 /// The future is owned rather than borrowing the loader: the load runs on a
 /// task that outlives the call that started it.
+#[async_trait]
 pub trait RepoLoader<R>: Send + Sync {
     fn load(&self, repo_name: String) -> BoxFuture<'static, Result<R>>;
+
+    /// The repo id of the repo called `repo_name`, if this loader serves it
+    /// without anything having added it: [`MononokeRepos::get`] then adds its
+    /// slot and builds it.
+    async fn find(&self, _repo_name: &str) -> Result<Option<i32>> {
+        Ok(None)
+    }
 }
 
 /// Set of repos currently associated with an instance of Mononoke
@@ -312,6 +321,15 @@ impl<R> MononokeRepos<R> {
         }
     }
 
+    /// Runs `f` if the repo is absent, while no repo can be added or removed,
+    /// and returns what it returns, for the caller to drop once the collection
+    /// is unlocked. `f` must not call back into this collection: `update_lock`
+    /// is not re-entrant.
+    pub fn if_absent<T>(&self, repo_name: &str, f: impl FnOnce() -> T) -> Option<T> {
+        let _lock = self.update_lock.lock();
+        (!self.contains(repo_name)).then(f)
+    }
+
     /// Method responsible for bulk populating MononokeRepos from an
     /// input iterator of Repos. This method completely discards any previous
     /// repos that were part of MononokeRepos and uses the input to generate
@@ -343,6 +361,9 @@ impl<R> MononokeRepos<R> {
     /// Concurrent callers for the same repo share a single build, and a caller
     /// that goes away neither cancels nor restarts it.
     ///
+    /// An absent repo is added as a lazy repo first if the loader finds it
+    /// ([`RepoLoader::find`]).
+    ///
     /// `None` covers both "not assigned to this service" and "assigned, but
     /// this collection cannot load anything", deliberately: splitting them
     /// would send a reader looking at shard assignment over a wiring mistake.
@@ -350,8 +371,17 @@ impl<R> MononokeRepos<R> {
     where
         R: Send + Sync + 'static,
     {
-        let Some(repo_slot) = self.name_to_repo_map.load().get(repo_name).cloned() else {
-            return Ok(None);
+        let repo_slot = match self.name_to_repo_map.load().get(repo_name).cloned() {
+            Some(repo_slot) => repo_slot,
+            None => {
+                let Some(loader) = &self.loader else {
+                    return Ok(None);
+                };
+                let Some(repo_id) = loader.find(repo_name).await? else {
+                    return Ok(None);
+                };
+                self.get_or_add_lazy_slot(repo_name, repo_id)
+            }
         };
 
         if let Some(repo) = repo_slot.loaded() {

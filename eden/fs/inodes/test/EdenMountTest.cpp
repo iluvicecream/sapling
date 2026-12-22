@@ -17,8 +17,11 @@
 #include <folly/executors/ManualExecutor.h>
 #include <folly/futures/FutureSplitter.h>
 #include <folly/futures/Promise.h>
-#include <folly/test/TestUtils.h>
+#include <folly/io/async/ScopedEventBaseThread.h>
+#include <folly/synchronization/Baton.h>
+#include <folly/testing/TestUtils.h>
 #include <gtest/gtest.h>
+#include <sys/socket.h>
 #include <filesystem>
 #include <stdexcept>
 #include <thread>
@@ -867,6 +870,68 @@ TEST(
       << "Eden mount should be alive during EdenMount::destroy despite failure in startChannel";
 
   shutdownBlocker.allowShutdownToComplete();
+  EXPECT_TRUE(mountDestroyDetector.mountIsDeleted());
+}
+
+TEST(EdenMount, takeoverNfsRetainsMountThroughQueuedRegistration) {
+  auto nfsThread = folly::ScopedEventBaseThread{};
+  auto testMount = TestMount{/*enableActivityBuffer=*/true,
+                             kPathMapDefaultCaseSensitive,
+                             /*errorLogger=*/nullptr,
+                             /*configureEdenConfig=*/{},
+                             nfsThread.getEventBase()};
+  testMount.setMountProtocol(MountProtocol::NFS);
+  auto treeBuilder = FakeTreeBuilder{};
+  testMount.initialize(treeBuilder);
+  auto mountDestroyDetector = EdenMountDestroyDetector{testMount};
+  auto mountOwner = std::move(testMount.getEdenMount());
+  std::weak_ptr<EdenMount> weakMount{mountOwner};
+  auto shutdownBlocker =
+      EdenMountShutdownBlocker::preventShutdownFromCompleting(*mountOwner);
+  auto& rootInode = testMount.getRootInode();
+
+  auto eventBaseBlocked = folly::Baton<>();
+  auto releaseEventBase = folly::Baton<>();
+  nfsThread.getEventBase()->runInEventBaseThread([&] {
+    eventBaseBlocked.post();
+    releaseEventBase.wait();
+  });
+  ASSERT_TRUE(eventBaseBlocked.try_wait_for(10s));
+  auto releaseGuard = folly::makeGuard([&] { releaseEventBase.post(); });
+
+  int sockets[2];
+  ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));
+  auto peer = folly::File{sockets[1], true};
+  auto takeoverFuture =
+      mountOwner->takeoverNfs(NfsChannelData{folly::File{sockets[0], true}});
+
+  rootInode.reset();
+  mountOwner.reset();
+  shutdownBlocker.allowShutdownToComplete();
+  testMount.drainServerExecutor();
+  EXPECT_TRUE(mountDestroyDetector.mountIsAlive())
+      << "queued NFS registration must retain the mount";
+
+  // `preparePostFsChannelCompletion` is a separate detached continuation;
+  // a second shutdown blocker keeps the mount object alive while it runs.
+  auto mount = weakMount.lock();
+  ASSERT_TRUE(mount);
+  auto teardownBlocker =
+      EdenMountShutdownBlocker::preventShutdownFromCompleting(*mount);
+  auto fsChannelCompletionFuture = mount->getFsChannelCompletionFuture();
+  mount.reset();
+
+  peer.close();
+  releaseEventBase.post();
+  releaseGuard.dismiss();
+  std::move(takeoverFuture).get(kTimeout);
+
+  std::move(fsChannelCompletionFuture)
+      .within(kTimeout)
+      .getVia(testMount.getServerExecutor().get());
+  teardownBlocker.allowShutdownToComplete();
+  testMount.drainServerExecutor();
+
   EXPECT_TRUE(mountDestroyDetector.mountIsDeleted());
 }
 
