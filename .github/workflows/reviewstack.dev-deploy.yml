@@ -1,9 +1,6 @@
 name: Publish https://reviewstack.dev
 
-on:
-  workflow_dispatch:
-  schedule:
-    - cron: '0 0 * * 1-5'
+on: workflow_dispatch
 
 jobs:
   deploy:
@@ -16,7 +13,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: "24"
       - name: Install Yarn
         run: npm install -g yarn
       - name: Grant Access
