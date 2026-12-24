@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { FileDiff, parsePatchFiles, type FileDiffMetadata } from '@pierre/diffs';
-	import ChevronDownIcon from '@lucide/svelte/icons/chevron-down';
-	import ChevronRightIcon from '@lucide/svelte/icons/chevron-right';
+	import { FileTree, type GitStatus, type GitStatusEntry } from '@pierre/trees';
+	import SearchIcon from '@lucide/svelte/icons/search';
+	import XIcon from '@lucide/svelte/icons/x';
 
 	interface Props {
 		patch: string;
@@ -10,50 +11,54 @@
 
 	let { patch, diffStyle = 'split' }: Props = $props();
 
+	interface FileEntry {
+		index: number;
+		file: FileDiffMetadata;
+		name: string;
+		additions: number;
+		deletions: number;
+		gitStatus: GitStatus;
+		statusLabel: string;
+		statusClass: string;
+	}
+
 	interface ParsedResult {
-		files: FileDiffMetadata[];
+		files: FileEntry[];
 		parseFailed: boolean;
 	}
 
-	let parsed = $derived.by<ParsedResult>(() => {
-		if (!patch.trim()) return { files: [], parseFailed: false };
-		try {
-			const patches = parsePatchFiles(patch);
-			const files: FileDiffMetadata[] = [];
-			for (const p of patches) {
-				for (const f of p.files) {
-					files.push(f);
-				}
-			}
-			return { files, parseFailed: false };
-		} catch {
-			return { files: [], parseFailed: true };
+	function getStatusMeta(type: FileDiffMetadata['type']): {
+		gitStatus: GitStatus;
+		statusLabel: string;
+		statusClass: string;
+	} {
+		switch (type) {
+			case 'new':
+				return {
+					gitStatus: 'added',
+					statusLabel: 'New',
+					statusClass: 'bg-emerald-500/15 text-emerald-400'
+				};
+			case 'deleted':
+				return {
+					gitStatus: 'deleted',
+					statusLabel: 'Deleted',
+					statusClass: 'bg-rose-500/15 text-rose-400'
+				};
+			case 'rename-pure':
+			case 'rename-changed':
+				return {
+					gitStatus: 'renamed',
+					statusLabel: 'Renamed',
+					statusClass: 'bg-sky-500/15 text-sky-400'
+				};
+			default:
+				return {
+					gitStatus: 'modified',
+					statusLabel: 'Modified',
+					statusClass: 'bg-amber-500/15 text-amber-400'
+				};
 		}
-	});
-
-	let collapsed = $state<Record<number, boolean>>({});
-
-	$effect(() => {
-		// Reset collapse state when switching to a different patch
-		void patch;
-		collapsed = {};
-	});
-
-	let allCollapsed = $derived(
-		parsed.files.length > 0 && parsed.files.every((_, idx) => Boolean(collapsed[idx]))
-	);
-
-	function toggleFile(idx: number) {
-		collapsed = { ...collapsed, [idx]: !collapsed[idx] };
-	}
-
-	function toggleAll() {
-		const next = !allCollapsed;
-		const map: Record<number, boolean> = {};
-		for (let i = 0; i < parsed.files.length; i++) {
-			map[i] = next;
-		}
-		collapsed = map;
 	}
 
 	function getLineStats(file: FileDiffMetadata): { additions: number; deletions: number } {
@@ -70,51 +75,118 @@
 		return { additions, deletions };
 	}
 
-	function trackSticky(node: HTMLElement) {
-		let scrollParent: HTMLElement | null = node.parentElement;
-		while (scrollParent) {
-			const oy = getComputedStyle(scrollParent).overflowY;
-			if (oy === 'auto' || oy === 'scroll') break;
-			scrollParent = scrollParent.parentElement;
-		}
-		if (!scrollParent) return;
-
-		const scroller = scrollParent;
-		let raf = 0;
-
-		function update() {
-			raf = 0;
-			const parentCard = node.parentElement;
-			if (!parentCard) return;
-			const scrollerRect = scroller.getBoundingClientRect();
-			const padTop = Number.parseFloat(getComputedStyle(scroller).paddingTop) || 0;
-			const stickyY = scrollerRect.top + padTop;
-			const nodeTop = node.getBoundingClientRect().top;
-			const cardTop = parentCard.getBoundingClientRect().top;
-			const isStuck = cardTop < stickyY - 1 && Math.abs(nodeTop - stickyY) <= 2;
-			if (isStuck) {
-				node.setAttribute('data-stuck', 'true');
-			} else {
-				node.removeAttribute('data-stuck');
+	let parsed = $derived.by<ParsedResult>(() => {
+		if (!patch.trim()) return { files: [], parseFailed: false };
+		try {
+			const patches = parsePatchFiles(patch);
+			const files: FileEntry[] = [];
+			let index = 0;
+			for (const p of patches) {
+				for (const f of p.files) {
+					const { additions, deletions } = getLineStats(f);
+					const meta = getStatusMeta(f.type);
+					files.push({
+						index: index++,
+						file: f,
+						name: f.name,
+						additions,
+						deletions,
+						...meta
+					});
+				}
 			}
+			return { files, parseFailed: false };
+		} catch {
+			return { files: [], parseFailed: true };
+		}
+	});
+
+	let filterQuery = $state('');
+	let selectedPath = $state<string | null>(null);
+	let treeContainer = $state<HTMLDivElement | null>(null);
+
+	$effect(() => {
+		const files = parsed.files;
+		filterQuery = '';
+		selectedPath = files[0]?.name ?? null;
+	});
+
+	let filteredFiles = $derived.by(() => {
+		const q = filterQuery.trim().toLowerCase();
+		if (!q) return parsed.files;
+		return parsed.files.filter(
+			(f) =>
+				f.name.toLowerCase().includes(q) ||
+				(f.file.prevName && f.file.prevName.toLowerCase().includes(q))
+		);
+	});
+
+	let selectedEntry = $derived(
+		parsed.files.find((f) => f.name === selectedPath) ?? filteredFiles[0] ?? null
+	);
+
+	$effect(() => {
+		const el = treeContainer;
+		const currentFiles = filteredFiles;
+		if (!el) return;
+
+		el.innerHTML = '';
+		if (currentFiles.length === 0) return;
+
+		const byPath = new Map<string, FileEntry>();
+		const paths: string[] = [];
+		const gitStatus: GitStatusEntry[] = [];
+		for (const entry of currentFiles) {
+			byPath.set(entry.name, entry);
+			paths.push(entry.name);
+			gitStatus.push({ path: entry.name, status: entry.gitStatus });
 		}
 
-		function onScroll() {
-			if (!raf) raf = requestAnimationFrame(update);
-		}
+		const tree = new FileTree({
+			paths,
+			gitStatus,
+			search: false,
+			flattenEmptyDirectories: true,
+			initialExpansion: 'open',
+			renderRowDecoration: ({ item }) => {
+				if (item.kind !== 'file') return null;
+				const entry = byPath.get(item.path);
+				if (!entry) return null;
 
-		update();
-		scroller.addEventListener('scroll', onScroll, { passive: true });
-		window.addEventListener('resize', onScroll, { passive: true });
-
-		return {
-			destroy() {
-				if (raf) cancelAnimationFrame(raf);
-				scroller.removeEventListener('scroll', onScroll);
-				window.removeEventListener('resize', onScroll);
+				const parts: Array<{ text: string; color?: string }> = [];
+				if (entry.additions > 0) {
+					parts.push({ text: `+${entry.additions}`, color: '#34d399' });
+				}
+				if (entry.deletions > 0) {
+					parts.push({ text: `-${entry.deletions}`, color: '#fb7185' });
+				}
+				if (parts.length === 0) {
+					if (entry.file.hunks.length === 0) {
+						return {
+							text: 'bin',
+							parts: [{ text: 'bin', color: '#71717a' }]
+						};
+					}
+					return null;
+				}
+				return {
+					text: parts.map((p) => p.text).join(' '),
+					parts
+				};
+			},
+			onSelectionChange: (selected) => {
+				const first = selected[0];
+				if (first && byPath.has(first)) {
+					selectedPath = first;
+				}
 			}
+		});
+		tree.render({ containerWrapper: el });
+
+		return () => {
+			tree.cleanUp();
 		};
-	}
+	});
 
 	function mountFileDiff(
 		node: HTMLElement,
@@ -152,68 +224,102 @@
 </script>
 
 {#if parsed.parseFailed}
-	<pre class="whitespace-pre-wrap px-4 py-3 font-mono text-xs text-zinc-300">{patch}</pre>
-{:else if parsed.files.length > 0}
-	<div class="w-full">
-		{#if parsed.files.length > 1}
-			<div class="flex items-center justify-between border-b border-zinc-800 px-4 py-2 text-xs text-zinc-400">
-				<span>{parsed.files.length} files changed</span>
-				<button
-					type="button"
-					onclick={toggleAll}
-					class="cursor-pointer rounded-md px-2 py-1 font-medium text-zinc-300 transition hover:bg-zinc-800 hover:text-white"
-				>
-					{allCollapsed ? 'Expand all' : 'Collapse all'}
-				</button>
-			</div>
-		{/if}
-
-		{#each parsed.files as file, idx (idx)}
-			{@const isCollapsed = Boolean(collapsed[idx])}
-			{@const stats = getLineStats(file)}
-			<div class="border-b border-zinc-800 bg-zinc-950">
-				<div
-					use:trackSticky
-					class="group sticky top-0 z-20 px-0 transition-[padding] duration-200 ease-out data-[stuck=true]:px-2.5"
-				>
+	<div class="h-full overflow-auto p-4">
+		<pre class="whitespace-pre-wrap font-mono text-xs text-zinc-300">{patch}</pre>
+	</div>
+{:else if parsed.files.length === 0}
+	<div class="flex h-full items-center justify-center p-8 text-xs text-zinc-500">
+		No file changes in this commit.
+	</div>
+{:else}
+	<div class="flex h-full min-h-0 w-full flex-col lg:flex-row">
+		<!-- Left Changed Files Tree powered by @pierre/trees -->
+		<aside class="flex h-56 shrink-0 flex-col border-b border-zinc-800 bg-zinc-950 lg:h-full lg:w-80 lg:border-r lg:border-b-0">
+			<div class="flex h-10 shrink-0 items-center gap-2 border-b border-zinc-800 px-3">
+				<SearchIcon class="size-3.5 shrink-0 text-zinc-500" />
+				<input
+					type="text"
+					bind:value={filterQuery}
+					placeholder="Filter changed files..."
+					aria-label="Filter changed files"
+					class="h-full w-full bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+				/>
+				{#if filterQuery}
 					<button
 						type="button"
-						onclick={() => toggleFile(idx)}
-						aria-expanded={!isCollapsed}
-						class="flex w-full cursor-pointer items-center justify-between gap-3 rounded-none border border-transparent bg-zinc-900 px-5 py-2 text-left text-xs transition-all duration-200 ease-out hover:bg-zinc-800/90 group-data-[stuck=true]:rounded-xl group-data-[stuck=true]:border-zinc-800/80 group-data-[stuck=true]:bg-zinc-900/75 group-data-[stuck=true]:px-2.5 group-data-[stuck=true]:shadow-md group-data-[stuck=true]:backdrop-blur-md group-data-[stuck=true]:hover:bg-zinc-900/90 {isCollapsed
-							? ''
-							: 'border-b-zinc-800'}"
+						onclick={() => (filterQuery = '')}
+						class="inline-flex size-4 shrink-0 items-center justify-center rounded text-zinc-500 hover:text-zinc-200"
+						aria-label="Clear filter"
 					>
-						<div class="flex min-w-0 items-center gap-2">
-							{#if isCollapsed}
-								<ChevronRightIcon class="size-3.5 shrink-0 text-zinc-400" />
-							{:else}
-								<ChevronDownIcon class="size-3.5 shrink-0 text-zinc-400" />
-							{/if}
-							<span class="truncate font-mono font-medium text-zinc-200">
-								{#if file.prevName && file.prevName !== file.name}
-									{file.prevName} → {file.name}
-								{:else}
-									{file.name}
-								{/if}
-							</span>
-						</div>
-
-						<div class="flex shrink-0 items-center gap-2 font-mono text-[11px]">
-							{#if stats.additions > 0}
-								<span class="text-emerald-400">+{stats.additions}</span>
-							{/if}
-							{#if stats.deletions > 0}
-								<span class="text-rose-400">-{stats.deletions}</span>
-							{/if}
-						</div>
+						<XIcon class="size-3" />
 					</button>
-				</div>
-
-				{#if !isCollapsed}
-					<div use:mountFileDiff={{ fileDiff: file, diffStyle }} class="w-full overflow-x-auto"></div>
+				{:else}
+					<span class="shrink-0 rounded bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+						{parsed.files.length}
+					</span>
 				{/if}
 			</div>
-		{/each}
+
+			<div class="relative min-h-0 flex-1">
+				{#if filteredFiles.length === 0}
+					<div class="px-3 py-6 text-center text-xs text-zinc-500">No matching files</div>
+				{/if}
+				<div
+					bind:this={treeContainer}
+					class={[
+						'pierre-tree-host-dark h-full w-full overflow-hidden py-1',
+						filteredFiles.length === 0 && 'hidden'
+					]}
+				></div>
+			</div>
+		</aside>
+
+		<!-- Right Selected File Diff -->
+		<div class="flex min-h-0 min-w-0 flex-1 flex-col bg-zinc-950">
+			{#if selectedEntry}
+				<div class="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-zinc-800 bg-zinc-900/60 px-4 text-xs">
+					<div class="flex min-w-0 items-center gap-2">
+						<span
+							class="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold {selectedEntry.statusClass}"
+						>
+							{selectedEntry.statusLabel}
+						</span>
+						<span class="truncate font-mono font-medium text-zinc-100">
+							{#if selectedEntry.file.prevName && selectedEntry.file.prevName !== selectedEntry.name}
+								{selectedEntry.file.prevName} → {selectedEntry.name}
+							{:else}
+								{selectedEntry.name}
+							{/if}
+						</span>
+					</div>
+
+					<div class="flex shrink-0 items-center gap-2 font-mono text-[11px]">
+						{#if selectedEntry.additions > 0}
+							<span class="text-emerald-400">+{selectedEntry.additions}</span>
+						{/if}
+						{#if selectedEntry.deletions > 0}
+							<span class="text-rose-400">-{selectedEntry.deletions}</span>
+						{/if}
+					</div>
+				</div>
+
+				<div class="min-h-0 flex-1 overflow-auto">
+					{#if selectedEntry.file.hunks.length === 0}
+						<div class="flex h-full items-center justify-center p-8 text-xs text-zinc-500">
+							{#if selectedEntry.file.type === 'rename-pure'}
+								File renamed without content changes.
+							{:else}
+								Binary file or empty diff cannot be displayed.
+							{/if}
+						</div>
+					{:else}
+						<div
+							use:mountFileDiff={{ fileDiff: selectedEntry.file, diffStyle }}
+							class="w-full overflow-x-auto"
+						></div>
+					{/if}
+				</div>
+			{/if}
+		</div>
 	</div>
 {/if}

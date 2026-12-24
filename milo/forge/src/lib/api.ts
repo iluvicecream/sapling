@@ -412,6 +412,20 @@ export const forgeApi = {
 		return out;
 	},
 
+	async getCommit(repo: string, commit: string): Promise<CommitEntry> {
+		const raw = await requestJSON<unknown>(
+			`/api/forge/repos/${encodeURIComponent(repo)}/commit?commit=${encodeURIComponent(commit)}`
+		);
+		const m = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+		const id = pickCommitId(m.ids ?? m.id) || commit;
+		const author = String(m.author ?? '');
+		const date = String(m.date ?? m.timestamp ?? '');
+		const message = String(m.message ?? m.summary ?? '');
+		const rawParents = Array.isArray(m.parents) ? m.parents : [];
+		const parents = rawParents.map(pickCommitId).filter(Boolean);
+		return { id, author, date, message, parents };
+	},
+
 	getDiff(repo: string, commit: string): Promise<string> {
 		return requestText(
 			`/api/forge/repos/${encodeURIComponent(repo)}/diff?commit=${encodeURIComponent(commit)}`

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import {
 		forgeApi,
@@ -22,9 +23,12 @@
 	import CheckIcon from '@lucide/svelte/icons/check';
 	import DownloadIcon from '@lucide/svelte/icons/download';
 	import FileCodeIcon from '@lucide/svelte/icons/file-code';
+	import LinkIcon from '@lucide/svelte/icons/link';
 	import XIcon from '@lucide/svelte/icons/x';
 
 	let repo = $derived(page.params.repo ?? '');
+	let urlCommit = $derived(page.url.searchParams.get('commit') ?? '');
+	let urlTab = $derived(page.url.searchParams.get('tab'));
 
 	let activeTab = $state<'code' | 'commits'>('code');
 	let bookmarks = $state<BookmarkEntry[]>([]);
@@ -47,13 +51,15 @@
 	let cloneOpen = $state(false);
 	let copiedClone = $state(false);
 	let copiedFile = $state(false);
+	let copiedLink = $state(false);
 
-	// Diff sheet
+	// Diff sheet (URL-driven via ?commit=<hash>)
 	let diffOpen = $state(false);
 	let diffCommit = $state<CommitEntry | null>(null);
 	let diffText = $state('');
 	let diffLoading = $state(false);
 	let diffStyle = $state<'unified' | 'split'>('split');
+	let diffRequestSeq = 0;
 
 	let cloneCommand = $derived(`sl clone mononoke://127.0.0.1:8443/${repo}`);
 	let selectedFileDownloadUrl = $derived(
@@ -84,7 +90,11 @@
 		fileSlowLoading = false;
 		filePaths = [];
 		commits = [];
-		activeTab = 'code';
+		const initialTab: 'code' | 'commits' =
+			page.url.searchParams.get('tab') === 'commits' || page.url.searchParams.has('commit')
+				? 'commits'
+				: 'code';
+		activeTab = initialTab;
 		try {
 			bookmarks = await forgeApi.listBookmarks(targetRepo);
 			if (bookmarks.length > 0) {
@@ -93,7 +103,11 @@
 					bookmarks.find((b) => b.name === 'master') ??
 					bookmarks[0];
 				selectedBookmark = preferred.name;
-				await loadRepoFiles(targetRepo, preferred.name);
+				if (initialTab === 'commits') {
+					await loadCommits();
+				} else {
+					await loadRepoFiles(targetRepo, preferred.name);
+				}
 			} else {
 				selectedBookmark = '';
 				filePaths = [];
@@ -243,17 +257,37 @@
 		}
 	}
 
-	async function openDiff(c: CommitEntry) {
-		diffCommit = c;
-		diffText = '';
+	async function loadDiffById(targetRepo: string, commitId: string) {
+		const seq = ++diffRequestSeq;
 		diffOpen = true;
 		diffLoading = true;
+		diffText = '';
+		const existing = commits.find((c) => c.id === commitId || c.id.startsWith(commitId));
+		diffCommit = existing ?? { id: commitId, author: '', date: '', message: '', parents: [] };
+
 		try {
-			diffText = await forgeApi.getDiff(repo, c.id);
+			const [commitInfo, patch] = await Promise.all([
+				forgeApi.getCommit(targetRepo, commitId).catch(() => existing ?? null),
+				forgeApi.getDiff(targetRepo, commitId)
+			]);
+			if (seq !== diffRequestSeq) return;
+			if (commitInfo) diffCommit = commitInfo;
+			diffText = patch;
 		} catch (err) {
+			if (seq !== diffRequestSeq) return;
 			diffText = `Error loading diff: ${err instanceof Error ? err.message : String(err)}`;
 		} finally {
-			diffLoading = false;
+			if (seq === diffRequestSeq) {
+				diffLoading = false;
+			}
+		}
+	}
+
+	function handleDiffOpenChange(open: boolean) {
+		diffOpen = open;
+		if (!open && urlCommit) {
+			const target = `/repos/${encodeURIComponent(repo)}${activeTab === 'commits' ? '?tab=commits' : ''}`;
+			goto(target);
 		}
 	}
 
@@ -270,24 +304,49 @@
 
 	function switchTab(tab: 'code' | 'commits') {
 		activeTab = tab;
+		const target = `/repos/${encodeURIComponent(repo)}${tab === 'commits' ? '?tab=commits' : ''}`;
+		goto(target, { replaceState: true });
 		if (tab === 'commits' && commits.length === 0 && selectedBookmark) {
 			loadCommits();
+		} else if (tab === 'code' && filePaths.length === 0 && selectedBookmark) {
+			loadRepoFiles();
 		}
 	}
 
-	async function copyText(text: string, which: 'clone' | 'file') {
+	async function copyText(text: string, which: 'clone' | 'file' | 'link') {
 		await navigator.clipboard.writeText(text);
 		if (which === 'clone') {
 			copiedClone = true;
 			setTimeout(() => (copiedClone = false), 1500);
-		} else {
+		} else if (which === 'file') {
 			copiedFile = true;
 			setTimeout(() => (copiedFile = false), 1500);
+		} else {
+			copiedLink = true;
+			setTimeout(() => (copiedLink = false), 1500);
 		}
 	}
 
 	$effect(() => {
 		initRepo(repo);
+	});
+
+	$effect(() => {
+		const targetRepo = repo;
+		const commitId = urlCommit;
+		if (!targetRepo) return;
+		if (commitId) {
+			loadDiffById(targetRepo, commitId);
+		} else {
+			diffOpen = false;
+		}
+	});
+
+	$effect(() => {
+		if (urlTab === 'commits' && activeTab !== 'commits') {
+			activeTab = 'commits';
+			if (commits.length === 0 && selectedBookmark) loadCommits();
+		}
 	});
 </script>
 
@@ -499,10 +558,10 @@ sl push --to main --create</pre>
 					<ul class="divide-y divide-border">
 						{#each commits as c (c.id)}
 							<li>
-								<button
-									type="button"
-									onclick={() => openDiff(c)}
-									class="flex w-full cursor-pointer items-center justify-between gap-4 px-5 py-3 text-left transition hover:bg-muted/40"
+								<a
+									href={`/repos/${encodeURIComponent(repo)}?tab=commits&commit=${encodeURIComponent(c.id)}`}
+									data-sveltekit-noscroll
+									class="flex w-full items-center justify-between gap-4 px-5 py-3 text-left transition hover:bg-muted/40"
 								>
 									<div class="min-w-0 flex-1">
 										<p class="truncate text-sm font-medium text-foreground">
@@ -515,7 +574,7 @@ sl push --to main --create</pre>
 									<code class="shrink-0 rounded bg-muted px-2 py-0.5 font-mono text-xs text-muted-foreground">
 										{c.id.slice(0, 12)}
 									</code>
-								</button>
+								</a>
 							</li>
 						{/each}
 					</ul>
@@ -556,38 +615,56 @@ sl push --to main --create</pre>
 </Dialog.Root>
 
 <!-- Commit Diff Side Sheet powered by @pierre/diffs -->
-<Sheet.Root bind:open={diffOpen}>
+<Sheet.Root open={diffOpen} onOpenChange={handleDiffOpenChange}>
 	<Sheet.Content
 		side="right"
 		showCloseButton={false}
-		class="flex flex-col gap-0 border-zinc-800 bg-zinc-950 p-0 text-zinc-100 data-[side=right]:w-[92vw] data-[side=right]:sm:max-w-5xl"
+		class="flex flex-col gap-0 border-zinc-800 bg-zinc-950 p-0 text-zinc-100 data-[side=right]:w-[96vw] data-[side=right]:sm:max-w-[92vw]"
 	>
-		<div class="pointer-events-none absolute inset-x-0 top-0 z-10 h-18" aria-hidden="true">
-			<div
-				class="absolute inset-0 backdrop-blur-[1px] [mask-image:linear-gradient(to_bottom,black_0%,black_65%,transparent_100%)]"
-			></div>
-			<div
-				class="absolute inset-0 backdrop-blur-[3px] [mask-image:linear-gradient(to_bottom,black_0%,black_50%,transparent_85%)]"
-			></div>
-			<div
-				class="absolute inset-0 backdrop-blur-[6px] [mask-image:linear-gradient(to_bottom,black_0%,black_35%,transparent_70%)]"
-			></div>
-			<div
-				class="absolute inset-0 backdrop-blur-[12px] [mask-image:linear-gradient(to_bottom,black_0%,black_20%,transparent_55%)]"
-			></div>
-			<div
-				class="absolute inset-0 bg-gradient-to-b from-zinc-950/90 via-zinc-950/55 to-transparent"
-			></div>
-		</div>
-		<div class="pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between p-3">
-			<div class="pointer-events-auto flex items-center gap-2">
+		<div class="flex shrink-0 items-center justify-between gap-4 border-b border-zinc-800 bg-zinc-950 px-4 py-2.5">
+			<div class="flex min-w-0 items-center gap-2.5">
 				<Sheet.Title
-					class="rounded-full border border-zinc-800 bg-zinc-900/85 px-3 py-1 font-mono text-xs font-semibold text-zinc-100 shadow-md backdrop-blur-md"
+					class="shrink-0 rounded-full border border-zinc-800 bg-zinc-900 px-3 py-1 font-mono text-xs font-semibold text-zinc-100"
 				>
-					{diffCommit?.id.slice(0, 12) ?? 'diff'}
+					{(diffCommit?.id || urlCommit).slice(0, 12) || 'diff'}
 				</Sheet.Title>
 
-				<div class="inline-flex rounded-full border border-zinc-800 bg-zinc-900/85 p-0.5 text-[11px] shadow-md backdrop-blur-md">
+				<button
+					type="button"
+					onclick={() => {
+						const id = diffCommit?.id || urlCommit;
+						if (id) {
+							copyText(
+								`${window.location.origin}/repos/${encodeURIComponent(repo)}/commit/${encodeURIComponent(id)}`,
+								'link'
+							);
+						}
+					}}
+					title="Copy commit link"
+					aria-label="Copy commit link"
+					class="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full border border-zinc-800 bg-zinc-900 text-zinc-300 transition hover:bg-zinc-800 hover:text-white"
+				>
+					{#if copiedLink}
+						<CheckIcon class="size-3.5 text-emerald-400" />
+					{:else}
+						<LinkIcon class="size-3.5" />
+					{/if}
+				</button>
+
+				{#if diffCommit && (diffCommit.message || diffCommit.author)}
+					<div class="min-w-0">
+						<p class="truncate text-xs font-medium text-white">
+							{diffCommit.message.split('\n')[0]}
+						</p>
+						<p class="truncate text-[11px] text-zinc-400">
+							{diffCommit.author}{#if diffCommit.date} · {diffCommit.date}{/if}
+						</p>
+					</div>
+				{/if}
+			</div>
+
+			<div class="flex shrink-0 items-center gap-2">
+				<div class="inline-flex rounded-full border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
 					<button
 						type="button"
 						onclick={() => (diffStyle = 'split')}
@@ -607,26 +684,21 @@ sl push --to main --create</pre>
 						Unified
 					</button>
 				</div>
-			</div>
 
-			<Sheet.Close
-				class="pointer-events-auto inline-flex size-8 items-center justify-center rounded-full border border-zinc-800 bg-zinc-900/85 text-zinc-300 shadow-md backdrop-blur-md transition hover:bg-zinc-800 hover:text-white"
-				aria-label="Close"
-			>
-				<XIcon class="size-4" />
-			</Sheet.Close>
+				<Sheet.Close
+					class="inline-flex size-8 items-center justify-center rounded-full border border-zinc-800 bg-zinc-900 text-zinc-300 transition hover:bg-zinc-800 hover:text-white"
+					aria-label="Close"
+				>
+					<XIcon class="size-4" />
+				</Sheet.Close>
+			</div>
 		</div>
 
-		<div class="min-h-0 flex-1 overflow-y-auto pt-14 pb-4">
-			{#if diffCommit}
-				<div class="border-b border-zinc-800 px-4 pb-3">
-					<p class="text-sm font-medium text-white">{diffCommit.message}</p>
-					<p class="mt-1 text-xs text-zinc-400">{diffCommit.author} · {diffCommit.date}</p>
-				</div>
-			{/if}
-
+		<div class="min-h-0 flex-1 overflow-hidden">
 			{#if diffLoading}
-				<p class="px-4 py-4 font-mono text-xs text-zinc-500">Loading diff...</p>
+				<div class="flex h-full items-center justify-center font-mono text-xs text-zinc-500">
+					Loading diff...
+				</div>
 			{:else}
 				<PierreDiffViewer patch={diffText} {diffStyle} />
 			{/if}
