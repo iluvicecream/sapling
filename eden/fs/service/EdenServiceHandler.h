@@ -381,11 +381,17 @@ class EdenServiceHandler
       ChangesSinceV2Result& result,
       std::unique_ptr<ChangesSinceV2Params> params) override;
 
-  folly::SemiFuture<std::unique_ptr<ScmStatus>>
-  semifuture_getScmStatusBetweenRevisions(
+  folly::coro::Task<std::unique_ptr<ScmStatus>> co_getScmStatusBetweenRevisions(
+      apache::thrift::RequestParams params,
       std::unique_ptr<std::string> mountPoint,
       std::unique_ptr<std::string> oldHash,
       std::unique_ptr<std::string> newHash) override;
+
+  folly::coro::Task<std::unique_ptr<GetScmStatusResult>>
+  co_getScmStatusBetweenRevisionsV2(
+      apache::thrift::RequestParams params,
+      std::unique_ptr<GetScmStatusBetweenRevisionsV2Params> statusParams)
+      override;
 
   folly::SemiFuture<std::unique_ptr<MatchFileSystemResponse>>
   semifuture_matchFilesystem(

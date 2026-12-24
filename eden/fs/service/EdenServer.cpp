@@ -857,12 +857,6 @@ size_t getNumberPendingFuseRequests(const EdenMount* mount) {
 }
 #endif // __linux__
 
-std::shared_ptr<folly::Executor> makeDiffWorkThreads(
-    std::shared_ptr<const EdenConfig>& edenConfig) {
-  return std::make_shared<UnboundedQueueExecutor>(
-      edenConfig->numDiffWorkThreads.getValue(), "DiffWorkThreadPool");
-}
-
 std::shared_ptr<folly::Executor> makePrefetchFilesV2Threads(
     bool usePrefetchExecutor,
     std::shared_ptr<const EdenConfig>& edenConfig) {
@@ -1282,7 +1276,11 @@ EdenServer::EdenServer(
       thriftUseResourcePools_{edenConfig->thriftUseResourcePools.getValue()},
       thriftUseSerialExecution_{
           edenConfig->thriftUseSerialExecution.getValue()},
-      diffWorkExecutor_{makeDiffWorkThreads(edenConfig)},
+      diffWorkerCount_{
+          std::max<uint64_t>(edenConfig->numDiffWorkThreads.getValue(), 1)},
+      diffWorkExecutor_{std::make_shared<UnboundedQueueExecutor>(
+          diffWorkerCount_,
+          "DiffWorkThreadPool")},
       thriftUsePrefetchExecutor_{
           edenConfig->thriftUsePrefetchExecutor.getValue()},
       prefetchFilesV2Executor_{
@@ -3064,7 +3062,8 @@ ImmediateFuture<std::shared_ptr<EdenMount>> EdenServer::mount(
     bool readOnly,
     OverlayChecker::ProgressCallback&& progressCallback,
     optional<TakeoverData::MountInfo>&& optionalTakeover,
-    bool quiet) {
+    bool quiet,
+    ObjectFetchContext::RequestInfo requestInfo) {
   folly::stop_watch<> mountStopWatch;
 
   const auto mountPath = initialConfig->getMountPath();
@@ -3109,7 +3108,8 @@ ImmediateFuture<std::shared_ptr<EdenMount>> EdenServer::mount(
         std::move(journal),
         getStats().copy(),
         std::nullopt,
-        std::move(walkDetector));
+        std::move(walkDetector),
+        std::move(requestInfo));
   } catch (...) {
     // mountFinished() records the stop of a mount in mountPoints_. This one
     // never got there; if the path is there, it belongs to another mount.
@@ -3270,7 +3270,9 @@ ImmediateFuture<std::shared_ptr<EdenMount>> EdenServer::mount(
                       edenMount->getOverlay()->hadCleanStartup(),
                       inodeCatalogType.has_value()
                           ? static_cast<int64_t>(inodeCatalogType.value())
-                          : 0});
+                          : 0,
+                      ObjectFetchContext::getClientCorrelator(
+                          edenMount->getMountRequestInfo().get())});
               return makeFuture(std::move(t));
             });
       });
@@ -3726,11 +3728,14 @@ folly::SemiFuture<Unit> EdenServer::createThriftServer() {
   server_->setMaxRequests(edenConfig->thriftMaxRequests.getValue());
 
   // Set up the CPU worker threads
-  size_t thriftCpuThreads = edenConfig->thriftNumWorkers.getValue();
+  const auto thriftCpuThreads = edenConfig->thriftNumWorkers.getValue();
   if (!thriftUseResourcePools_) {
     server_->setNumCPUWorkerThreads(thriftCpuThreads);
+    // Thrift resolves zero to its default pool size.
+    thriftWorkerCount_ = server_->getNumCPUWorkerThreads();
   } else {
     server_->requireResourcePools();
+    thriftWorkerCount_ = thriftCpuThreads;
     auto executor = std::make_shared<folly::CPUThreadPoolExecutor>(
         std::make_pair(thriftCpuThreads, thriftCpuThreads),
         folly::CPUThreadPoolExecutor::makeThrottledLifoSemQueue(

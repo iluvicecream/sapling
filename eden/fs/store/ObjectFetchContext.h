@@ -306,12 +306,23 @@ class ObjectFetchContext : public RefCounted {
     return fetchedSource_.load(std::memory_order_relaxed);
   }
 
-  // RequestInfo keys used by SaplingBackingStore
+  using RequestInfo = std::unordered_map<std::string, std::string>;
+  using RequestInfoPtr = std::shared_ptr<const RequestInfo>;
+
   inline static const std::string kClientCorrelator = "client-correlator";
   inline static const std::string kClientEntryPoint = "client-entrypoint";
 
-  virtual const std::unordered_map<std::string, std::string>* getRequestInfo()
-      const = 0;
+  virtual const RequestInfo* getRequestInfo() const = 0;
+
+  static std::string getClientCorrelator(const RequestInfo* info) {
+    if (info) {
+      auto it = info->find(kClientCorrelator);
+      if (it != info->end()) {
+        return it->second;
+      }
+    }
+    return {};
+  }
 
   /**
    * Support deprioritizing in sub-classes.

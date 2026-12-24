@@ -6,6 +6,10 @@
  */
 
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Error;
@@ -66,6 +70,8 @@ struct CachingCredentialsProvider<P> {
     cached: RwLock<Option<AwsCredentials>>,
     /// Held while calling `inner`.
     last_failure: Mutex<Option<RefreshFailure>>,
+    #[cfg(test)]
+    failure_warnings: AtomicUsize,
 }
 
 struct RefreshFailure {
@@ -80,6 +86,8 @@ impl<P> CachingCredentialsProvider<P> {
             inner,
             cached: RwLock::new(None),
             last_failure: Mutex::new(None),
+            #[cfg(test)]
+            failure_warnings: AtomicUsize::new(0),
         }
     }
 }
@@ -152,6 +160,8 @@ impl<P: ProvideAwsCredentials + Send + Sync> ProvideAwsCredentials
                         let cached_credentials_expire_at = usable
                             .as_ref()
                             .and_then(|credentials| *credentials.expires_at());
+                        #[cfg(test)]
+                        self.failure_warnings.fetch_add(1, Ordering::Relaxed);
                         warn!(
                             ?cached_credentials_expire_at,
                             "Failed to refresh AWS credentials for S3: {error}"

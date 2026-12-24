@@ -112,6 +112,7 @@
 #include "eden/fs/utils/MountInfoTable.h"
 #include "eden/fs/utils/NotImplemented.h"
 #include "eden/fs/utils/ProcUtil.h"
+#include "eden/fs/utils/RootPathMatcher.h"
 #include "eden/fs/utils/SourceLocation.h"
 
 using folly::Future;
@@ -962,6 +963,8 @@ EdenServiceHandler::getProcessor() {
 folly::SemiFuture<folly::Unit> EdenServiceHandler::semifuture_mount(
     std::unique_ptr<MountArgument> argument) {
   auto helper = INSTRUMENT_THRIFT_CALL(INFO, (*argument->mountPoint()));
+  auto& context = helper->getThriftFetchContext();
+  context.fillClientRequestInfo(argument->cri());
   server_->noteActivity("mount");
   return wrapImmediateFuture(
              std::move(helper),
@@ -974,7 +977,13 @@ folly::SemiFuture<folly::Unit> EdenServiceHandler::semifuture_mount(
                    mountPoint, edenClientPath);
 
                return server_
-                   ->mount(std::move(initialConfig), *argument->readOnly())
+                   ->mount(
+                       std::move(initialConfig),
+                       *argument->readOnly(),
+                       [](auto) {},
+                       std::nullopt,
+                       /*quiet=*/false,
+                       *context.getRequestInfo())
                    .unit();
              }).thenError([this](const folly::exception_wrapper& ex) {
                auto outcome = ErrorLogOutcome::Disabled;
@@ -2792,76 +2801,6 @@ buildIncludedAndExcludedRoots(
       std::move(outIncludedRoots), std::move(outExcludedRoots));
 }
 
-/*
- * Determines if a given path should be returned based on the includedRoots and
- * excludedRoots provided by the caller of changesSinceV2.
- *
- */
-bool isPathIncluded(
-    const std::vector<RelativePath>& includedRoots,
-    const std::vector<RelativePath>& excludedRoots,
-    const std::vector<std::string>& includedSuffixes,
-    const std::vector<std::string>& excludedSuffixes,
-    const RelativePath& path,
-    dtype_t type,
-    CaseSensitivity caseSensitivity) {
-  if (!includedRoots.empty()) {
-    bool included = false;
-    // test to see if path matches includedRoots - include the path
-    for (const auto& includedRoot : includedRoots) {
-      if (isPathPieceEqual(includedRoot, path, caseSensitivity) ||
-          includedRoot.isParentDirOf(path, caseSensitivity)) {
-        included = true;
-        break;
-      }
-    }
-
-    // includedRoots not empty and no match - do not include the path
-    if (!included) {
-      return false;
-    }
-  }
-
-  // Ignore suffixes for directory changes
-  if (!includedSuffixes.empty() && type != dtype_t::Dir) {
-    bool included = false;
-    // test to see if path matches includedSuffixes - include the path
-    for (const auto& includedSuffix : includedSuffixes) {
-      if (ends_with(path.asString(), includedSuffix)) {
-        included = true;
-        break;
-      }
-    }
-
-    // includedSuffixes not empty and no match - do not include the path
-    if (!included) {
-      return false;
-    }
-  }
-
-  // if exclude filter is not empty
-  if (!excludedRoots.empty()) {
-    // test to see if path matches excludedRoots - exclude the path
-    for (const auto& excludedRoot : excludedRoots) {
-      if (isPathPieceEqual(excludedRoot, path, caseSensitivity) ||
-          excludedRoot.isParentDirOf(path, caseSensitivity)) {
-        return false;
-      }
-    }
-  }
-
-  if (!excludedSuffixes.empty() && type != dtype_t::Dir) {
-    for (const auto& excludedSuffix : excludedSuffixes) {
-      if (ends_with(path.asString(), excludedSuffix)) {
-        return false;
-      }
-    }
-  }
-
-  // Path should be included
-  return true;
-}
-
 ScopeMove classifyScopeMove(
     RelativePathPiece from,
     RelativePathPiece to,
@@ -2987,7 +2926,7 @@ void EdenServiceHandler::sync_changesSinceV2(
     auto maxNumberOfChanges = config->notifyMaxNumberOfChanges.getValue();
     auto notificationsStateDirectory =
         config->notificationsStateDirectory.getValue();
-    auto includedAndExcludedRoots = buildIncludedAndExcludedRoots(
+    auto [include, exclude] = buildIncludedAndExcludedRoots(
         includeVCSRoots,
         includeStateChanges,
         config->vcsDirectories.getValue(),
@@ -2995,26 +2934,25 @@ void EdenServiceHandler::sync_changesSinceV2(
         excludedRoots,
         root,
         notificationsStateDirectory);
-    auto includedAndExcludedSuffixes =
-        std::make_pair(includedSuffixes, excludedSuffixes);
+    const auto caseSensitivity = mount.getCheckoutConfig()->getCaseSensitive();
+    const RootPathMatcher rootMatcher{include, exclude, caseSensitivity};
+    const auto isPathIncluded = [&](RelativePathPiece path, dtype_t type) {
+      return rootMatcher.matchesPath(path) &&
+          (type == dtype_t::Dir ||
+           matchesPathSuffixes(
+               path.view(), includedSuffixes, excludedSuffixes));
+    };
 
     // excludedRoots takes precedence, so a directory rename only matters to
     // the included roots that are not excluded.
-    const auto caseSensitivity = mount.getCheckoutConfig()->getCaseSensitive();
+    const RootPathMatcher excludeMatcher{{}, exclude, caseSensitivity};
     std::vector<RelativePath> watchedRoots;
     std::copy_if(
-        includedAndExcludedRoots.first.begin(),
-        includedAndExcludedRoots.first.end(),
+        include.begin(),
+        include.end(),
         std::back_inserter(watchedRoots),
         [&](const RelativePath& includedRoot) {
-          return isPathIncluded(
-              {},
-              includedAndExcludedRoots.second,
-              {},
-              {},
-              includedRoot,
-              dtype_t::Dir,
-              caseSensitivity);
+          return excludeMatcher.matchesPath(includedRoot);
         });
 
     uint64_t numChanges = 0;
@@ -3052,14 +2990,7 @@ void EdenServiceHandler::sync_changesSinceV2(
           }
 
           const auto passesFilters = [&](const RelativePath& path) {
-            return isPathIncluded(
-                includedAndExcludedRoots.first,
-                includedAndExcludedRoots.second,
-                includedAndExcludedSuffixes.first,
-                includedAndExcludedSuffixes.second,
-                path,
-                current.type,
-                caseSensitivity);
+            return isPathIncluded(path, current.type);
           };
 
           // A caller without root keeps what the path filters below report.
@@ -4972,12 +4903,13 @@ EdenServiceHandler::co_getScmStatusV2(
   co_return result;
 }
 
-folly::SemiFuture<unique_ptr<ScmStatus>>
-EdenServiceHandler::semifuture_getScmStatusBetweenRevisions(
+folly::coro::Task<unique_ptr<ScmStatus>>
+EdenServiceHandler::co_getScmStatusBetweenRevisions(
+    apache::thrift::RequestParams params,
     unique_ptr<string> mountPoint,
     unique_ptr<string> oldHash,
     unique_ptr<string> newHash) {
-  auto* context = getRequestContext();
+  auto* context = params.getRequestContext();
   auto helper = INSTRUMENT_THRIFT_CALL_WITH_CANCELLATION(
       DBG2,
       true,
@@ -4988,40 +4920,112 @@ EdenServiceHandler::semifuture_getScmStatusBetweenRevisions(
   auto mountHandle = lookupMount(mountPoint);
   auto& fetchContext = helper->getFetchContext();
 
-  // parseRootId assumes that the passed in id will contain information
-  // about the active filter. This legacy code path does not respect filters,
-  // so the last active filter will always be passed in if it exists. For
-  // non-FFS repos, the last filterID will be std::nullopt.
-  std::string resolvedOldId =
-      resolveRootIdWithLastFilter(std::move(*oldHash), mountHandle);
-  std::string resolvedNewId =
-      resolveRootIdWithLastFilter(std::move(*newHash), mountHandle);
+  // Use the last active FilteredFS filter, if any, for both revisions.
+  auto& objectStore = mountHandle.getObjectStore();
+  auto oldRootId = objectStore.parseRootId(
+      resolveRootIdWithLastFilter(std::move(*oldHash), mountHandle));
+  auto newRootId = objectStore.parseRootId(
+      resolveRootIdWithLastFilter(std::move(*newHash), mountHandle));
 
-  auto callback = std::make_unique<ScmStatusDiffCallback>();
+  ScmStatusDiffCallback callback;
   auto requestToken = fetchContext->getCancellationToken();
-  auto diffFuture = diffBetweenRoots(
-      mountHandle.getObjectStore().parseRootId(resolvedOldId),
-      mountHandle.getObjectStore().parseRootId(resolvedNewId),
-      *mountHandle.getEdenMount().getCheckoutConfig(),
-      mountHandle.getObjectStorePtr(),
+  DiffContext diffContext{
+      &callback,
       folly::cancellation_token_merge(
           context->getConnectionContext()->getCancellationToken(),
           requestToken),
       fetchContext,
-      callback.get());
-  return wrapImmediateFuture(
-             std::move(helper),
-             std::move(diffFuture)
-                 .thenValue([callback = std::move(callback),
-                             requestToken = std::move(requestToken)](auto&&) {
-                   // A cancelled diff holds a partial status.
-                   if (requestToken.isCancellationRequested()) {
-                     throw folly::OperationCancelled{};
-                   }
-                   return std::make_unique<ScmStatus>(
-                       callback->extractStatus());
-                 }))
-      .semi();
+      true,
+      mountHandle.getEdenMount().getCheckoutConfig()->getCaseSensitive(),
+      mountHandle.getObjectStorePtr(),
+      nullptr};
+  diffContext.revisionDiffWorkerCount = server_->getThriftWorkerCount();
+  co_await co_diffRoots(&diffContext, oldRootId, newRootId);
+  // A cancelled diff holds a partial status.
+  if (requestToken.isCancellationRequested()) {
+    throw folly::OperationCancelled{};
+  }
+  co_return std::make_unique<ScmStatus>(callback.extractStatus());
+}
+
+namespace {
+std::vector<RelativePath> relpathsFromUserPaths(
+    const std::vector<PathString>& paths) {
+  std::vector<RelativePath> result;
+  result.reserve(paths.size());
+  for (const auto& path : paths) {
+    result.push_back(relpathFromUserPath(path));
+  }
+  return result;
+}
+} // namespace
+
+folly::coro::Task<std::unique_ptr<GetScmStatusResult>>
+EdenServiceHandler::co_getScmStatusBetweenRevisionsV2(
+    apache::thrift::RequestParams params,
+    std::unique_ptr<GetScmStatusBetweenRevisionsV2Params> statusParams) {
+  auto* context = params.getRequestContext();
+  const auto& includedRoots = *statusParams->includedRoots();
+  const auto& includedSuffixes = *statusParams->includedSuffixes();
+  const auto& excludedRoots = *statusParams->excludedRoots();
+  const auto& excludedSuffixes = *statusParams->excludedSuffixes();
+  auto helper = INSTRUMENT_THRIFT_CALL_WITH_CANCELLATION(
+      DBG2,
+      true,
+      context,
+      *statusParams->mountPoint(),
+      folly::to<string>("oldHash=", logHash(*statusParams->oldHash())),
+      folly::to<string>("newHash=", logHash(*statusParams->newHash())),
+      folly::to<string>("includedRoots=", toLogArg(includedRoots)),
+      folly::to<string>("includedSuffixes=", toLogArg(includedSuffixes)),
+      folly::to<string>("excludedRoots=", toLogArg(excludedRoots)),
+      folly::to<string>("excludedSuffixes=", toLogArg(excludedSuffixes)));
+  auto mountHandle = lookupMount(statusParams->mountPoint());
+  auto& fetchContext = helper->getFetchContext();
+
+  // Filters are handled as in getScmStatusBetweenRevisions.
+  auto& objectStore = mountHandle.getObjectStore();
+  auto oldRootId = objectStore.parseRootId(resolveRootIdWithLastFilter(
+      std::move(*statusParams->oldHash()), mountHandle));
+  auto newRootId = objectStore.parseRootId(resolveRootIdWithLastFilter(
+      std::move(*statusParams->newHash()), mountHandle));
+
+  auto caseSensitive =
+      mountHandle.getEdenMount().getCheckoutConfig()->getCaseSensitive();
+  const RootPathMatcher rootMatcher{
+      relpathsFromUserPaths(includedRoots),
+      relpathsFromUserPaths(excludedRoots),
+      caseSensitive};
+
+  ScmStatusDiffCallback callback;
+  // The connection token fires when the client goes away, the request token
+  // when EdenFS cancels the request, for example for a forced restart.
+  auto cancellation = folly::cancellation_token_merge(
+      context->getConnectionContext()->getCancellationToken(),
+      fetchContext->getCancellationToken());
+  DiffContext diffContext{
+      &callback,
+      cancellation,
+      fetchContext,
+      true,
+      caseSensitive,
+      mountHandle.getObjectStorePtr(),
+      nullptr};
+  diffContext.revisionDiffWorkerCount = server_->getDiffWorkerCount();
+  diffContext.includedSuffixes = std::move(*statusParams->includedSuffixes());
+  diffContext.excludedSuffixes = std::move(*statusParams->excludedSuffixes());
+  co_await co_withExecutor(
+      server_->getDiffWorkExecutor(),
+      co_diffRoots(&diffContext, oldRootId, newRootId, rootMatcher.lookup({})));
+  // A cancelled diff holds a partial status.
+  if (cancellation.isCancellationRequested()) {
+    throw folly::OperationCancelled{};
+  }
+
+  auto result = std::make_unique<GetScmStatusResult>();
+  result->status() = callback.extractStatus();
+  result->version() = server_->getVersion();
+  co_return result;
 }
 
 folly::SemiFuture<std::unique_ptr<MatchFileSystemResponse>>
