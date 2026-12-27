@@ -172,12 +172,36 @@
 							<label for="scs-port" class="text-xs font-medium text-muted-foreground">SCS Port</label>
 							<Input id="scs-port" type="number" bind:value={cfg.services.scs.port} />
 						</div>
+						<div class="space-y-1.5">
+							<label for="git-host" class="text-xs font-medium text-muted-foreground">Git Server Host</label>
+							<Input id="git-host" bind:value={cfg.services.git.host} />
+						</div>
+						<div class="space-y-1.5">
+							<label for="git-port" class="text-xs font-medium text-muted-foreground">Git Server Port</label>
+							<Input id="git-port" type="number" bind:value={cfg.services.git.port} />
+						</div>
+						<div class="space-y-1.5">
+							<label for="lfs-host" class="text-xs font-medium text-muted-foreground">LFS Server Host</label>
+							<Input id="lfs-host" bind:value={cfg.services.lfs.host} />
+						</div>
+						<div class="space-y-1.5">
+							<label for="lfs-port" class="text-xs font-medium text-muted-foreground">LFS Server Port</label>
+							<Input id="lfs-port" type="number" bind:value={cfg.services.lfs.port} />
+						</div>
 					</div>
 
 					<div class="flex flex-wrap gap-5 text-sm">
 						<label class="flex items-center gap-2 text-muted-foreground">
 							<input type="checkbox" bind:checked={cfg.services.slapi.readonly} />
 							SLAPI Read-only
+						</label>
+						<label class="flex items-center gap-2 text-muted-foreground">
+							<input type="checkbox" bind:checked={cfg.services.git.readonly} />
+							Git Read-only
+						</label>
+						<label class="flex items-center gap-2 text-muted-foreground">
+							<input type="checkbox" bind:checked={cfg.services.lfs.readonly} />
+							LFS Read-only
 						</label>
 					</div>
 
@@ -187,6 +211,8 @@
 							<Input bind:value={cfg.binaries.mononoke} placeholder="mononoke binary path" />
 							<Input bind:value={cfg.binaries.scs_server} placeholder="scs_server binary path" />
 							<Input bind:value={cfg.binaries.scsc} placeholder="scsc binary path" />
+							<Input bind:value={cfg.binaries.git_server} placeholder="git_server binary path" />
+							<Input bind:value={cfg.binaries.lfs_server} placeholder="lfs_server binary path" />
 						</div>
 					</div>
 

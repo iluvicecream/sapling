@@ -18,6 +18,12 @@ func TestLoadOrInitAndGenerateMononokeConfig(t *testing.T) {
 	if len(cfg.Repos) != 1 || cfg.Repos[0].Name != "default" {
 		t.Fatalf("unexpected default repos: %+v", cfg.Repos)
 	}
+	if !cfg.Services.Git.Enabled || cfg.Services.Git.Port != 8444 {
+		t.Fatalf("unexpected default git service config: %+v", cfg.Services.Git)
+	}
+	if !cfg.Services.LFS.Enabled || cfg.Services.LFS.Port != 8445 {
+		t.Fatalf("unexpected default lfs service config: %+v", cfg.Services.LFS)
+	}
 
 	if err := GenerateMononokeConfig(cfg); err != nil {
 		t.Fatalf("GenerateMononokeConfig: %v", err)

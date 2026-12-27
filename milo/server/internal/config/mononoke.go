@@ -1,10 +1,13 @@
 package config
 
 import (
+	"bytes"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -68,15 +71,8 @@ func GenerateMononokeConfig(cfg *MiloConfig) error {
 			"repo_name":       r.Name,
 			"repo_id":         r.ID,
 			"spec_path":       specPath,
-			"is_deep_sharded": false,
+			"loading_profile": "default",
 			"enabled":         r.Enabled,
-			"services": map[string]bool{
-				ServiceCommand:     true,
-				ServiceSLAPIServer: true,
-				ServiceSCSServer:   true,
-				ServiceGitServer:   true,
-				ServiceLFSServer:   true,
-			},
 		})
 
 		repoSpec := map[string]any{
@@ -121,11 +117,24 @@ func GenerateMononokeConfig(cfg *MiloConfig) error {
 								"skeleton_manifests_v2",
 								"unodes",
 							},
+							"git_delta_manifest_v2_config": map[string]any{
+								"max_inlined_object_size": 2000,
+								"max_inlined_delta_size":  2000,
+								"delta_chunk_size":        4096,
+							},
 						},
 					},
 				},
 				"infinitepush": map[string]any{
 					"allow_writes": true,
+				},
+				"lfs": map[string]any{
+					"threshold":               1048576,
+					"rollout_percentage":      100,
+					"use_upstream_lfs_server": false,
+				},
+				"git_configs": map[string]any{
+					"git_lfs_interpret_pointers": true,
 				},
 				"source_control_service": map[string]any{
 					"permit_writes":                !r.ReadOnly,
@@ -181,6 +190,13 @@ func GenerateMononokeConfig(cfg *MiloConfig) error {
 				"legacy_tier": "milo",
 			},
 		},
+		"loading_profiles": map[string]any{
+			"default": map[string]any{
+				"services":     []int{1, 2, 3, 4, 5},
+				"deep_sharded": []int{},
+				"lazy_loading": []int{},
+			},
+		},
 		"repos": deploymentRepos,
 	}
 
@@ -223,6 +239,64 @@ func GenerateMononokeConfig(cfg *MiloConfig) error {
 		if err := os.WriteFile(jkPath, defaultJustKnobsJSON, 0o644); err != nil {
 			return fmt.Errorf("write just_knobs.json: %w", err)
 		}
+	}
+
+	// Register all repos with Mononoke as Git source of truth in local SQLite
+	// so git_server accepts pushes without rejecting them.
+	if err := ensureGitSourceOfTruth(sqlDir, cfg.Repos); err != nil {
+		return fmt.Errorf("seed git source of truth: %w", err)
+	}
+	return nil
+}
+
+func ensureGitSourceOfTruth(sqlDir string, repos []RepoEntry) error {
+	if len(repos) == 0 {
+		return nil
+	}
+	sqliteBin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		// Non-fatal if sqlite3 CLI is unavailable in minimal environments.
+		return nil
+	}
+	dbPath := filepath.Join(sqlDir, "sqlite_dbs")
+	var sql strings.Builder
+	sql.WriteString(`PRAGMA busy_timeout = 30000;
+CREATE TABLE IF NOT EXISTS source_of_truth_type (
+  source_of_truth VARCHAR(20) PRIMARY KEY NOT NULL,
+  sequence INTEGER NOT NULL
+);
+INSERT OR REPLACE INTO source_of_truth_type (source_of_truth, sequence) VALUES ('mononoke', 1), ('metagit', 2), ('locked', 3);
+CREATE TABLE IF NOT EXISTS git_repositories_source_of_truth (
+  id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+  repo_id INTEGER NOT NULL,
+  repo_name VARCHAR(255) NOT NULL,
+  source_of_truth VARCHAR(20) NOT NULL DEFAULT ('locked') REFERENCES source_of_truth_type (source_of_truth),
+  mutation_id INTEGER DEFAULT NULL,
+  storage_config VARCHAR(255) DEFAULT NULL
+);
+CREATE TABLE IF NOT EXISTS repo_id_sequence (
+  repo_id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS repo_id_idx ON git_repositories_source_of_truth (repo_id);
+CREATE UNIQUE INDEX IF NOT EXISTS repo_name_idx ON git_repositories_source_of_truth (repo_name);
+CREATE INDEX IF NOT EXISTS source_of_truth_idx ON git_repositories_source_of_truth (source_of_truth);
+CREATE INDEX IF NOT EXISTS mutation_id_idx ON git_repositories_source_of_truth (mutation_id);
+`)
+	for _, r := range repos {
+		// Mononoke stores repo_name as bytes (BLOB) in git_repositories_source_of_truth.
+		hexName := hex.EncodeToString([]byte(r.Name))
+		fmt.Fprintf(&sql,
+			"INSERT OR REPLACE INTO git_repositories_source_of_truth (repo_id, repo_name, source_of_truth) VALUES (%d, X'%s', 'mononoke');\n",
+			r.ID, hexName,
+		)
+	}
+
+	cmd := exec.Command(sqliteBin, dbPath)
+	cmd.Stdin = strings.NewReader(sql.String())
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("sqlite3 %s: %v (%s)", dbPath, err, strings.TrimSpace(stderr.String()))
 	}
 	return nil
 }

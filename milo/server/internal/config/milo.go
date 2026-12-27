@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 )
 
 // MiloConfig holds the top-level configuration for the Milo control plane and
@@ -31,24 +33,44 @@ type BinariesConfig struct {
 type ServicesConfig struct {
 	SLAPI SLAPIConfig `json:"slapi"`
 	SCS   SCSConfig   `json:"scs"`
+	Git   GitConfig   `json:"git"`
+	LFS   LFSConfig   `json:"lfs"`
 	Admin WebUIConfig `json:"admin"`
 	Forge WebUIConfig `json:"forge"`
 }
 
 type SLAPIConfig struct {
-	Enabled  bool   `json:"enabled"`
-	Host     string `json:"host"`
-	Port     int    `json:"port"`
-	ReadOnly bool   `json:"readonly"`
-	TLSCert  string `json:"tls_cert,omitempty"`
-	TLSKey   string `json:"tls_key,omitempty"`
-	TLSCA    string `json:"tls_ca,omitempty"`
+	Enabled   bool   `json:"enabled"`
+	Host      string `json:"host"`
+	Port      int    `json:"port"`
+	PublicURL string `json:"public_url,omitempty"`
+	ReadOnly  bool   `json:"readonly"`
+	TLSCert   string `json:"tls_cert,omitempty"`
+	TLSKey    string `json:"tls_key,omitempty"`
+	TLSCA     string `json:"tls_ca,omitempty"`
 }
 
 type SCSConfig struct {
 	Enabled bool   `json:"enabled"`
 	Host    string `json:"host"`
 	Port    int    `json:"port"`
+}
+
+type GitConfig struct {
+	Enabled   bool   `json:"enabled"`
+	Host      string `json:"host"`
+	Port      int    `json:"port"`
+	PublicURL string `json:"public_url,omitempty"`
+	ReadOnly  bool   `json:"readonly"`
+}
+
+type LFSConfig struct {
+	Enabled       bool   `json:"enabled"`
+	Host          string `json:"host"`
+	Port          int    `json:"port"`
+	PublicURL     string `json:"public_url,omitempty"`
+	ReadOnly      bool   `json:"readonly"`
+	MaxUploadSize int64  `json:"max_upload_size,omitempty"`
 }
 
 type WebUIConfig struct {
@@ -58,14 +80,58 @@ type WebUIConfig struct {
 	Command string `json:"command,omitempty"`
 }
 
+const (
+	VisibilityPrivate = "private"
+	VisibilityPublic  = "public"
+)
+
+type RepoACL struct {
+	Readers []string `json:"readers,omitempty"`
+	Writers []string `json:"writers,omitempty"`
+}
+
 type RepoEntry struct {
 	ID          int32  `json:"id"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Enabled     bool   `json:"enabled"`
 	ReadOnly    bool   `json:"readonly"`
+	// Visibility: "private" (default) | "public"
+	Visibility string  `json:"visibility,omitempty"`
+	ACL        RepoACL `json:"acl,omitempty"`
 	// DefaultCommitIdentityScheme: "BONSAI" | "HG" | "GIT"
 	DefaultCommitIdentityScheme string `json:"default_commit_identity_scheme,omitempty"`
+}
+
+func (r RepoEntry) EffectiveVisibility() string {
+	if strings.EqualFold(strings.TrimSpace(r.Visibility), VisibilityPublic) {
+		return VisibilityPublic
+	}
+	return VisibilityPrivate
+}
+
+func (r RepoEntry) IsPublic() bool {
+	return r.EffectiveVisibility() == VisibilityPublic
+}
+
+func (r RepoEntry) CanUserRead(username string, isAdmin bool) bool {
+	if isAdmin || r.IsPublic() {
+		return true
+	}
+	if username == "" {
+		return false
+	}
+	return slices.Contains(r.ACL.Readers, username) || slices.Contains(r.ACL.Writers, username)
+}
+
+func (r RepoEntry) CanUserWrite(username string, isAdmin bool) bool {
+	if isAdmin {
+		return true
+	}
+	if r.ReadOnly || username == "" {
+		return false
+	}
+	return slices.Contains(r.ACL.Writers, username)
 }
 
 // DefaultConfig creates a sensible default MiloConfig rooted at dataDir,
@@ -105,6 +171,18 @@ func DefaultConfig(rootDir, dataDir string) *MiloConfig {
 				Host:    "127.0.0.1",
 				Port:    8367,
 			},
+			Git: GitConfig{
+				Enabled:  true,
+				Host:     "127.0.0.1",
+				Port:     8444,
+				ReadOnly: false,
+			},
+			LFS: LFSConfig{
+				Enabled:  true,
+				Host:     "127.0.0.1",
+				Port:     8445,
+				ReadOnly: false,
+			},
 			Admin: WebUIConfig{
 				Enabled: true,
 				Dir:     filepath.Join(rootDir, "milo", "admin"),
@@ -125,6 +203,7 @@ func DefaultConfig(rootDir, dataDir string) *MiloConfig {
 				Description:                 "Default Mononoke repository",
 				Enabled:                     true,
 				ReadOnly:                    false,
+				Visibility:                  VisibilityPrivate,
 				DefaultCommitIdentityScheme: "HG",
 			},
 		},
@@ -237,6 +316,21 @@ func LoadOrInit(rootDir, dataDir string) (*MiloConfig, error) {
 	}
 	if cfg.DeploymentName == "" {
 		cfg.DeploymentName = "milo"
+	}
+
+	// Backfill newly added Git & LFS defaults for existing milo.json files.
+	defaults := DefaultConfig(rootDir, dataDir)
+	if cfg.Binaries.GitServer == "" {
+		cfg.Binaries.GitServer = defaults.Binaries.GitServer
+	}
+	if cfg.Binaries.LFSServer == "" {
+		cfg.Binaries.LFSServer = defaults.Binaries.LFSServer
+	}
+	if cfg.Services.Git.Host == "" && cfg.Services.Git.Port == 0 {
+		cfg.Services.Git = defaults.Services.Git
+	}
+	if cfg.Services.LFS.Host == "" && cfg.Services.LFS.Port == 0 {
+		cfg.Services.LFS = defaults.Services.LFS
 	}
 	return &cfg, nil
 }

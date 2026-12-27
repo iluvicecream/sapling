@@ -19,12 +19,21 @@ export interface LogEntry {
 	line: string;
 }
 
+export type RepoVisibility = 'private' | 'public';
+
+export interface RepoACL {
+	readers?: string[];
+	writers?: string[];
+}
+
 export interface RepoEntry {
 	id: number;
 	name: string;
 	description?: string;
 	enabled: boolean;
 	readonly: boolean;
+	visibility?: RepoVisibility;
+	acl?: RepoACL;
 	default_commit_identity_scheme?: string;
 }
 
@@ -44,6 +53,7 @@ export interface MintedCertResponse {
 	key_pem: string;
 	ca_pem: string;
 	sapling_config: string;
+	git_config?: string;
 }
 
 export interface MiloConfig {
@@ -72,6 +82,19 @@ export interface MiloConfig {
 			host: string;
 			port: number;
 		};
+		git: {
+			enabled: boolean;
+			host: string;
+			port: number;
+			readonly: boolean;
+		};
+		lfs: {
+			enabled: boolean;
+			host: string;
+			port: number;
+			readonly: boolean;
+			max_upload_size?: number;
+		};
 		admin: {
 			enabled: boolean;
 			dir: string;
@@ -96,7 +119,33 @@ export interface StatusResponse {
 	services: ServiceStatus[];
 }
 
-const DEFAULT_API_BASE = 'http://127.0.0.1:8080';
+export interface ServiceResourceUsage {
+	name: string;
+	cpu_percent: number;
+	ram_bytes: number;
+	processes: number;
+}
+
+export interface MetricsSample {
+	timestamp: string;
+	cpu_percent: number;
+	cpu_cores: number;
+	ram_used_bytes: number;
+	ram_total_bytes: number;
+	ram_percent: number;
+	storage_used_bytes: number;
+	storage_total_bytes: number;
+	storage_percent: number;
+	process_count: number;
+	services?: ServiceResourceUsage[];
+}
+
+export interface MetricsSnapshot {
+	current: MetricsSample;
+	history: MetricsSample[];
+}
+
+const DEFAULT_API_BASE = '';
 const STORAGE_KEY = 'milo_api_base';
 
 export function getApiBase(): string {
@@ -146,6 +195,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const miloApi = {
 	getStatus: () => request<StatusResponse>('/api/status'),
+	getMetrics: () => request<MetricsSnapshot>('/api/metrics'),
 	getConfig: () => request<MiloConfig>('/api/config'),
 	updateConfig: (cfg: MiloConfig) =>
 		request<MiloConfig>('/api/config', { method: 'PUT', body: JSON.stringify(cfg) }),
@@ -160,8 +210,24 @@ export const miloApi = {
 		name: string;
 		description?: string;
 		readonly?: boolean;
+		visibility?: RepoVisibility;
+		acl?: RepoACL;
 		default_commit_identity_scheme?: string;
 	}) => request<RepoEntry>('/api/repos', { method: 'POST', body: JSON.stringify(repo) }),
+	updateRepo: (
+		name: string,
+		patch: {
+			description?: string;
+			visibility?: RepoVisibility;
+			readonly?: boolean;
+			enabled?: boolean;
+			acl?: RepoACL;
+		}
+	) =>
+		request<RepoEntry>(`/api/repos/${encodeURIComponent(name)}`, {
+			method: 'PATCH',
+			body: JSON.stringify(patch)
+		}),
 	deleteRepo: (name: string) =>
 		request<{ deleted: string }>(`/api/repos/${encodeURIComponent(name)}`, { method: 'DELETE' }),
 

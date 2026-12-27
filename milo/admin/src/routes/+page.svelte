@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { resolve } from '$app/paths';
-	import { miloApi, getApiBase, type StatusResponse } from '#lib/api.js';
+	import { miloApi, getApiBase, type MetricsSnapshot, type StatusResponse } from '#lib/api.js';
+	import ResourceUsageGraphs from '#lib/components/ResourceUsageGraphs.svelte';
 	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
 	import TerminalIcon from '@lucide/svelte/icons/terminal';
 	import ServerIcon from '@lucide/svelte/icons/server';
@@ -10,18 +11,31 @@
 	import ArrowRightIcon from '@lucide/svelte/icons/arrow-right';
 
 	let status = $state<StatusResponse | null>(null);
+	let metrics = $state<MetricsSnapshot | null>(null);
 	let liveScsRepos = $state<string[] | null>(null);
 	let connectionError = $state<string | null>(null);
 
 	let runningCount = $derived(
 		status ? status.services.filter((s) => s.state === 'running').length : 0
 	);
-	let totalServices = $derived(status ? status.services.length : 4);
+	let totalServices = $derived(status ? status.services.length : 6);
+
+	async function refreshMetrics() {
+		try {
+			metrics = await miloApi.getMetrics();
+		} catch {
+			// Keep previous metrics snapshot if polling briefly fails
+		}
+	}
 
 	async function refreshAll() {
 		try {
-			const st = await miloApi.getStatus();
+			const [st, m] = await Promise.all([
+				miloApi.getStatus(),
+				miloApi.getMetrics().catch(() => metrics)
+			]);
 			status = st;
+			if (m) metrics = m;
 			connectionError = null;
 
 			const scsSvc = st.services.find((s) => s.name === 'scs');
@@ -42,8 +56,12 @@
 
 	onMount(() => {
 		refreshAll();
-		const timer = setInterval(refreshAll, 5000);
-		return () => clearInterval(timer);
+		const statusTimer = setInterval(refreshAll, 5000);
+		const metricsTimer = setInterval(refreshMetrics, 2000);
+		return () => {
+			clearInterval(statusTimer);
+			clearInterval(metricsTimer);
+		};
 	});
 </script>
 
@@ -129,6 +147,8 @@
 			</p>
 		</div>
 	</div>
+
+	<ResourceUsageGraphs {metrics} />
 </div>
 
 <button

@@ -130,7 +130,7 @@
 
 <svelte:head>
 	<title>Services — Milo Admin</title>
-	<meta name="description" content="Manage Mononoke SLAPI, SCS, Admin, and Forge services." />
+	<meta name="description" content="Manage Mononoke SLAPI, SCS, Git, LFS, Admin, and Forge services." />
 </svelte:head>
 
 <div class="w-full space-y-6">

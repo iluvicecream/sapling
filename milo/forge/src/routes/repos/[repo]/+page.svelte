@@ -2,14 +2,22 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import {
+		ApiError,
 		forgeApi,
+		isMarkdownPath,
+		isSvgPath,
 		type BookmarkEntry,
 		type CommitEntry,
-		type FilePreview
+		type FilePreview,
+		type ForgeEndpoints,
+		type ForgeRepoMeta
 	} from '#lib/api.js';
+	import { forgeCache } from '#lib/cache.js';
 	import PierreFileTree from '#lib/components/PierreFileTree.svelte';
 	import PierreFileViewer from '#lib/components/PierreFileViewer.svelte';
 	import PierreDiffViewer from '#lib/components/PierreDiffViewer.svelte';
+	import MarkdownViewer from '#lib/components/MarkdownViewer.svelte';
+	import ImageViewer from '#lib/components/ImageViewer.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
@@ -24,6 +32,11 @@
 	import DownloadIcon from '@lucide/svelte/icons/download';
 	import FileCodeIcon from '@lucide/svelte/icons/file-code';
 	import LinkIcon from '@lucide/svelte/icons/link';
+	import LockIcon from '@lucide/svelte/icons/lock';
+	import GlobeIcon from '@lucide/svelte/icons/globe';
+	import LogInIcon from '@lucide/svelte/icons/log-in';
+	import ShieldAlertIcon from '@lucide/svelte/icons/shield-alert';
+	import EyeIcon from '@lucide/svelte/icons/eye';
 	import XIcon from '@lucide/svelte/icons/x';
 
 	let repo = $derived(page.params.repo ?? '');
@@ -37,19 +50,34 @@
 	let selectedFilePath = $state<string | null>(null);
 	let displayedFilePath = $state<string | null>(null);
 	let filePreview = $state<FilePreview | null>(null);
+	let fileViewMode = $state<'preview' | 'code'>('preview');
 	let fileLoading = $state(false);
 	let fileSlowLoading = $state(false);
 	let fileAbort: AbortController | null = null;
 	let fileSlowTimer: ReturnType<typeof setTimeout> | null = null;
-	const fileCache = new Map<string, FilePreview>();
+	let repoInitSeq = 0;
 	let commits = $state<CommitEntry[]>([]);
 
 	let loading = $state(true);
 	let error = $state<string | null>(null);
+	let authRequired = $state(false);
+	let accessDenied = $state(false);
+	let repoMeta = $state<ForgeRepoMeta | null>(null);
 
-	// Clone modal
+	// Clone modal & endpoints
+	let endpoints = $state<ForgeEndpoints>(
+		forgeCache.endpoints ?? {
+			slapi_url: 'mononoke://127.0.0.1:8443',
+			git_url: 'https://127.0.0.1:8444/repos/git/ro',
+			lfs_url: 'https://127.0.0.1:8445',
+			git_enabled: true,
+			lfs_enabled: true
+		}
+	);
 	let cloneOpen = $state(false);
+	let cloneMode = $state<'sapling' | 'edenfs' | 'git'>('sapling');
 	let copiedClone = $state(false);
+	let copiedLfs = $state(false);
 	let copiedFile = $state(false);
 	let copiedLink = $state(false);
 
@@ -61,13 +89,30 @@
 	let diffStyle = $state<'unified' | 'split'>('split');
 	let diffRequestSeq = 0;
 
-	let cloneCommand = $derived(`sl clone mononoke://127.0.0.1:8443/${repo}`);
+	let slCloneCommand = $derived(`sl clone ${endpoints.slapi_url}/${repo}`);
+	let edenCloneCommand = $derived(`sl clone --eden ${endpoints.slapi_url}/${repo}`);
+	let gitCloneCommand = $derived(`git clone ${endpoints.git_url}/${repo}.git`);
+	let lfsConfigCommand = $derived(`git config lfs.url ${endpoints.lfs_url}/${repo}`);
+	let cloneCommand = $derived(
+		cloneMode === 'git'
+			? gitCloneCommand
+			: cloneMode === 'edenfs'
+				? edenCloneCommand
+				: slCloneCommand
+	);
 	let selectedFileDownloadUrl = $derived(
 		displayedFilePath && selectedBookmark
 			? forgeApi.getFileUrl(repo, { bookmark: selectedBookmark, path: displayedFilePath })
 			: ''
 	);
 	let selectedFileName = $derived(displayedFilePath?.split('/').pop() ?? 'file');
+	let isMarkdownFile = $derived(
+		Boolean(displayedFilePath && filePreview?.kind === 'text' && isMarkdownPath(displayedFilePath))
+	);
+	let isSvgFile = $derived(
+		Boolean(displayedFilePath && filePreview?.kind === 'text' && isSvgPath(displayedFilePath))
+	);
+	let hasPreviewToggle = $derived(isMarkdownFile || isSvgFile);
 
 	function formatBytes(bytes: number | null): string {
 		if (bytes === null || !Number.isFinite(bytes)) return '';
@@ -76,35 +121,104 @@
 		return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 	}
 
+	function arraysEqual(a: string[], b: string[]): boolean {
+		if (a.length !== b.length) return false;
+		for (let i = 0; i < a.length; i++) {
+			if (a[i] !== b[i]) return false;
+		}
+		return true;
+	}
+
 	async function initRepo(targetRepo: string) {
 		if (!targetRepo) return;
+		const seq = ++repoInitSeq;
 		fileAbort?.abort();
 		if (fileSlowTimer) clearTimeout(fileSlowTimer);
-		fileCache.clear();
-		loading = true;
+
 		error = null;
-		selectedFilePath = null;
-		displayedFilePath = null;
-		filePreview = null;
+		authRequired = false;
+		accessDenied = false;
 		fileLoading = false;
 		fileSlowLoading = false;
-		filePaths = [];
-		commits = [];
+
 		const initialTab: 'code' | 'commits' =
 			page.url.searchParams.get('tab') === 'commits' || page.url.searchParams.has('commit')
 				? 'commits'
 				: 'code';
 		activeTab = initialTab;
+
+		// Hydrate immediately from SWR cache if we've visited this repo before (0ms, no blank flash).
+		const cachedMeta = forgeCache.repoMeta.get(targetRepo) ?? null;
+		const cachedBookmarks = forgeCache.bookmarks.get(targetRepo);
+		repoMeta = cachedMeta;
+
+		if (cachedBookmarks) {
+			bookmarks = cachedBookmarks;
+			const remembered = forgeCache.selectedBookmark.get(targetRepo);
+			const preferred =
+				cachedBookmarks.find((b) => b.name === remembered) ??
+				cachedBookmarks.find((b) => b.name === 'main') ??
+				cachedBookmarks.find((b) => b.name === 'master') ??
+				cachedBookmarks[0];
+			selectedBookmark = preferred?.name ?? '';
+
+			if (selectedBookmark) {
+				const bmKey = `${targetRepo}:${selectedBookmark}`;
+				filePaths = forgeCache.filePaths.get(bmKey) ?? [];
+				commits = forgeCache.commits.get(bmKey) ?? [];
+				const last = forgeCache.lastFile.get(bmKey);
+				const lastPreview = last ? forgeCache.filePreview.get(`${bmKey}:${last}`) : undefined;
+				if (last && lastPreview) {
+					selectedFilePath = last;
+					displayedFilePath = last;
+					filePreview = lastPreview;
+				} else {
+					selectedFilePath = null;
+					displayedFilePath = null;
+					filePreview = null;
+				}
+			} else {
+				filePaths = [];
+				commits = [];
+				selectedFilePath = null;
+				displayedFilePath = null;
+				filePreview = null;
+			}
+			loading = false;
+		} else {
+			bookmarks = [];
+			selectedBookmark = '';
+			filePaths = [];
+			commits = [];
+			selectedFilePath = null;
+			displayedFilePath = null;
+			filePreview = null;
+			loading = true;
+		}
+
+		// Background revalidate
 		try {
-			bookmarks = await forgeApi.listBookmarks(targetRepo);
-			if (bookmarks.length > 0) {
+			const [meta, bmList] = await Promise.all([
+				forgeApi.getRepoMeta(targetRepo),
+				forgeApi.listBookmarks(targetRepo)
+			]);
+			if (seq !== repoInitSeq) return;
+			forgeCache.repoMeta.set(targetRepo, meta);
+			forgeCache.bookmarks.set(targetRepo, bmList);
+			repoMeta = meta;
+			bookmarks = bmList;
+
+			if (bmList.length > 0) {
+				const remembered = forgeCache.selectedBookmark.get(targetRepo);
 				const preferred =
-					bookmarks.find((b) => b.name === 'main') ??
-					bookmarks.find((b) => b.name === 'master') ??
-					bookmarks[0];
+					bmList.find((b) => b.name === remembered) ??
+					bmList.find((b) => b.name === 'main') ??
+					bmList.find((b) => b.name === 'master') ??
+					bmList[0];
 				selectedBookmark = preferred.name;
+				forgeCache.selectedBookmark.set(targetRepo, preferred.name);
 				if (initialTab === 'commits') {
-					await loadCommits();
+					await loadCommits(targetRepo, preferred.name);
 				} else {
 					await loadRepoFiles(targetRepo, preferred.name);
 				}
@@ -114,9 +228,18 @@
 				commits = [];
 			}
 		} catch (err) {
-			error = err instanceof Error ? err.message : 'Failed to load repository';
+			if (seq !== repoInitSeq) return;
+			if (err instanceof ApiError && err.status === 401) {
+				authRequired = true;
+			} else if (err instanceof ApiError && err.status === 403) {
+				accessDenied = true;
+			} else {
+				error = err instanceof Error ? err.message : 'Failed to load repository';
+			}
 		} finally {
-			loading = false;
+			if (seq === repoInitSeq) {
+				loading = false;
+			}
 		}
 	}
 
@@ -153,16 +276,33 @@
 
 	async function loadRepoFiles(targetRepo = repo, bookmark = selectedBookmark) {
 		if (!bookmark) return;
-		fileAbort?.abort();
-		if (fileSlowTimer) clearTimeout(fileSlowTimer);
-		fileCache.clear();
-		loading = true;
+		const bmKey = `${targetRepo}:${bookmark}`;
+		const cachedPaths = forgeCache.filePaths.get(bmKey);
+		const hasCache = cachedPaths !== undefined;
+
+		if (hasCache) {
+			filePaths = cachedPaths;
+			const last = forgeCache.lastFile.get(bmKey);
+			const defaultFile =
+				(last && cachedPaths.includes(last) ? last : undefined) ??
+				cachedPaths.find((p) => p.toLowerCase() === 'readme.md') ??
+				cachedPaths.find((p) => !p.endsWith('/'));
+			if (defaultFile && displayedFilePath !== defaultFile) {
+				openFile(defaultFile, targetRepo, bookmark);
+			}
+		} else {
+			fileAbort?.abort();
+			if (fileSlowTimer) clearTimeout(fileSlowTimer);
+			loading = true;
+			filePaths = [];
+			selectedFilePath = null;
+			displayedFilePath = null;
+			filePreview = null;
+			fileLoading = false;
+			fileSlowLoading = false;
+		}
 		error = null;
-		selectedFilePath = null;
-		displayedFilePath = null;
-		filePreview = null;
-		fileLoading = false;
-		fileSlowLoading = false;
+
 		try {
 			let paths: string[] = [];
 			try {
@@ -170,17 +310,29 @@
 			} catch {
 				paths = await walkTree(targetRepo, bookmark);
 			}
-			filePaths = paths;
+			if (targetRepo !== repo || bookmark !== selectedBookmark) return;
 
-			const defaultFile =
-				paths.find((p) => p.toLowerCase() === 'readme.md') ??
-				paths.find((p) => !p.endsWith('/'));
-			if (defaultFile) {
-				await openFile(defaultFile, targetRepo, bookmark);
+			forgeCache.filePaths.set(bmKey, paths);
+			if (!arraysEqual(filePaths, paths)) {
+				filePaths = paths;
+			}
+
+			const currentValid = selectedFilePath && paths.includes(selectedFilePath);
+			if (!currentValid) {
+				const last = forgeCache.lastFile.get(bmKey);
+				const defaultFile =
+					(last && paths.includes(last) ? last : undefined) ??
+					paths.find((p) => p.toLowerCase() === 'readme.md') ??
+					paths.find((p) => !p.endsWith('/'));
+				if (defaultFile) {
+					await openFile(defaultFile, targetRepo, bookmark);
+				}
 			}
 		} catch (err) {
-			error = err instanceof Error ? err.message : 'Failed to load files';
-			filePaths = [];
+			if (!hasCache) {
+				error = err instanceof Error ? err.message : 'Failed to load files';
+				filePaths = [];
+			}
 		} finally {
 			loading = false;
 		}
@@ -195,10 +347,13 @@
 		}
 
 		selectedFilePath = path;
+		fileViewMode = 'preview';
 		error = null;
 
-		const cacheKey = `${targetRepo}:${bookmark}:${path}`;
-		const cached = fileCache.get(cacheKey);
+		const bmKey = `${targetRepo}:${bookmark}`;
+		forgeCache.lastFile.set(bmKey, path);
+		const cacheKey = `${bmKey}:${path}`;
+		const cached = forgeCache.filePreview.get(cacheKey);
 		if (cached) {
 			displayedFilePath = path;
 			filePreview = cached;
@@ -224,7 +379,7 @@
 				controller.signal
 			);
 			if (fileAbort === controller) {
-				fileCache.set(cacheKey, preview);
+				forgeCache.filePreview.set(cacheKey, preview);
 				displayedFilePath = path;
 				filePreview = preview;
 			}
@@ -243,15 +398,26 @@
 		}
 	}
 
-	async function loadCommits() {
-		if (!selectedBookmark) return;
-		loading = true;
+	async function loadCommits(targetRepo = repo, bookmark = selectedBookmark) {
+		if (!bookmark) return;
+		const bmKey = `${targetRepo}:${bookmark}`;
+		const cached = forgeCache.commits.get(bmKey);
+		if (cached) {
+			commits = cached;
+		} else {
+			loading = true;
+		}
 		error = null;
 		try {
-			commits = await forgeApi.getLog(repo, { bookmark: selectedBookmark, limit: 30 });
+			const fresh = await forgeApi.getLog(targetRepo, { bookmark, limit: 30 });
+			if (targetRepo !== repo || bookmark !== selectedBookmark) return;
+			forgeCache.commits.set(bmKey, fresh);
+			commits = fresh;
 		} catch (err) {
-			error = err instanceof Error ? err.message : 'Failed to load commit log';
-			commits = [];
+			if (!cached) {
+				error = err instanceof Error ? err.message : 'Failed to load commit log';
+				commits = [];
+			}
 		} finally {
 			loading = false;
 		}
@@ -260,9 +426,20 @@
 	async function loadDiffById(targetRepo: string, commitId: string) {
 		const seq = ++diffRequestSeq;
 		diffOpen = true;
+		const existing = commits.find((c) => c.id === commitId || c.id.startsWith(commitId));
+		const diffKey = `${targetRepo}:${commitId}`;
+		const cached = forgeCache.diffs.get(diffKey);
+
+		if (cached) {
+			diffCommit =
+				cached.commit ?? existing ?? { id: commitId, author: '', date: '', message: '', parents: [] };
+			diffText = cached.patch;
+			diffLoading = false;
+			return;
+		}
+
 		diffLoading = true;
 		diffText = '';
-		const existing = commits.find((c) => c.id === commitId || c.id.startsWith(commitId));
 		diffCommit = existing ?? { id: commitId, author: '', date: '', message: '', parents: [] };
 
 		try {
@@ -273,6 +450,7 @@
 			if (seq !== diffRequestSeq) return;
 			if (commitInfo) diffCommit = commitInfo;
 			diffText = patch;
+			forgeCache.diffs.set(diffKey, { commit: commitInfo, patch });
 		} catch (err) {
 			if (seq !== diffRequestSeq) return;
 			diffText = `Error loading diff: ${err instanceof Error ? err.message : String(err)}`;
@@ -294,11 +472,13 @@
 	function selectBookmark(name: string) {
 		if (name === selectedBookmark) return;
 		selectedBookmark = name;
-		commits = [];
+		forgeCache.selectedBookmark.set(repo, name);
+		const bmKey = `${repo}:${name}`;
+		commits = forgeCache.commits.get(bmKey) ?? [];
 		if (activeTab === 'code') {
-			loadRepoFiles();
+			loadRepoFiles(repo, name);
 		} else {
-			loadCommits();
+			loadCommits(repo, name);
 		}
 	}
 
@@ -313,11 +493,14 @@
 		}
 	}
 
-	async function copyText(text: string, which: 'clone' | 'file' | 'link') {
+	async function copyText(text: string, which: 'clone' | 'lfs' | 'file' | 'link') {
 		await navigator.clipboard.writeText(text);
 		if (which === 'clone') {
 			copiedClone = true;
 			setTimeout(() => (copiedClone = false), 1500);
+		} else if (which === 'lfs') {
+			copiedLfs = true;
+			setTimeout(() => (copiedLfs = false), 1500);
 		} else if (which === 'file') {
 			copiedFile = true;
 			setTimeout(() => (copiedFile = false), 1500);
@@ -328,7 +511,23 @@
 	}
 
 	$effect(() => {
+		forgeApi
+			.getEndpoints()
+			.then((ep) => {
+				forgeCache.endpoints = ep;
+				endpoints = ep;
+			})
+			.catch(() => {});
+	});
+
+	$effect(() => {
 		initRepo(repo);
+	});
+
+	$effect(() => {
+		const onAuthChanged = () => initRepo(repo);
+		window.addEventListener('milo:auth-changed', onAuthChanged);
+		return () => window.removeEventListener('milo:auth-changed', onAuthChanged);
 	});
 
 	$effect(() => {
@@ -358,7 +557,20 @@
 	<!-- Flush Repo Navigation Bar (no top border, bottom border only) -->
 	<div class="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-border px-5">
 		<div class="flex h-full items-center gap-5">
-			<span class="text-sm font-semibold tracking-tight text-foreground">{repo}</span>
+			<div class="flex items-center gap-2">
+				<span class="text-sm font-semibold tracking-tight text-foreground">{repo}</span>
+				{#if repoMeta}
+					<span class="inline-flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+						{#if repoMeta.visibility === 'public'}
+							<GlobeIcon class="size-2.5" />
+							Public
+						{:else}
+							<LockIcon class="size-2.5" />
+							Private
+						{/if}
+					</span>
+				{/if}
+			</div>
 
 			<nav class="flex h-full items-center gap-1" aria-label="Repository sections">
 				<button
@@ -434,13 +646,40 @@
 
 	<!-- Body -->
 	<div class="flex min-h-0 flex-1 flex-col">
-		{#if error}
+		{#if authRequired}
+			<div class="flex flex-1 flex-col items-center justify-center p-8 text-center">
+				<div class="flex size-11 items-center justify-center rounded-full border border-border bg-muted/40 text-muted-foreground">
+					<LockIcon class="size-5" />
+				</div>
+				<h2 class="mt-4 text-base font-semibold text-foreground">Authentication required</h2>
+				<p class="mt-1 max-w-sm text-sm text-muted-foreground">
+					This repository is private or does not exist. Sign in to continue.
+				</p>
+				<Button
+					class="mt-5"
+					onclick={() => window.dispatchEvent(new CustomEvent('milo:open-login'))}
+				>
+					<LogInIcon class="size-4" />
+					Sign in
+				</Button>
+			</div>
+		{:else if accessDenied}
+			<div class="flex flex-1 flex-col items-center justify-center p-8 text-center">
+				<div class="flex size-11 items-center justify-center rounded-full border border-border bg-muted/40 text-muted-foreground">
+					<ShieldAlertIcon class="size-5" />
+				</div>
+				<h2 class="mt-4 text-base font-semibold text-foreground">Access denied</h2>
+				<p class="mt-1 max-w-sm text-sm text-muted-foreground">
+					Your account does not have read permission for this private repository. Ask an administrator to grant access.
+				</p>
+			</div>
+		{:else if error}
 			<div class="mx-5 mt-4 rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
 				{error}
 			</div>
 		{/if}
 
-		{#if !loading && bookmarks.length === 0}
+		{#if !authRequired && !accessDenied && !loading && bookmarks.length === 0}
 			<div class="flex-1 overflow-y-auto p-6">
 				<div class="mx-auto flex max-w-xl flex-col items-center py-16 text-center">
 					<TerminalIcon class="size-8 text-muted-foreground" strokeWidth={2} />
@@ -455,55 +694,122 @@ sl commit -A -m "Initial commit"
 sl push --to main --create</pre>
 				</div>
 			</div>
-		{:else if activeTab === 'code'}
+		{:else if !authRequired && !accessDenied && activeTab === 'code'}
 			<div class="flex min-h-0 flex-1 flex-col lg:flex-row">
 				<aside class="flex h-64 shrink-0 flex-col overflow-hidden border-b border-border lg:h-full lg:w-64 lg:border-r lg:border-b-0">
 					{#if loading && filePaths.length === 0}
 						<div class="p-4 text-center text-xs text-muted-foreground">Loading tree...</div>
 					{:else if filePaths.length === 0}
 						<div class="p-4 text-center text-xs text-muted-foreground">No files in repository.</div>
-					{:else}
+					{:else if !authRequired && !accessDenied}
 						<PierreFileTree paths={filePaths} onSelectFile={(p) => openFile(p)} />
 					{/if}
 				</aside>
 
 				<div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
 					{#if displayedFilePath && filePreview}
-						<div class="flex h-10 shrink-0 items-center justify-between border-b border-border px-4 text-xs">
+						<div class="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border px-4 text-xs">
 							<div class="flex min-w-0 items-center gap-2">
 								<span class="truncate font-mono font-medium">{displayedFilePath}</span>
 								{#if filePreview.size !== null}
 									<span class="shrink-0 text-muted-foreground">{formatBytes(filePreview.size)}</span>
 								{/if}
 							</div>
-							{#if filePreview.kind === 'text'}
-								<Button
-									variant="ghost"
-									size="sm"
-									onclick={() =>
-										copyText(filePreview?.kind === 'text' ? filePreview.content : '', 'file')}
-								>
-									{#if copiedFile}
-										<CheckIcon class="size-3.5 text-emerald-500" />
-										Copied
-									{:else}
-										<CopyIcon class="size-3.5" />
-										Copy
-									{/if}
-								</Button>
-							{:else}
-								<a
-									href={selectedFileDownloadUrl}
-									download={selectedFileName}
-									class="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-foreground transition hover:bg-accent"
-								>
-									<DownloadIcon class="size-3.5" />
-									Download
-								</a>
-							{/if}
+							<div class="flex shrink-0 items-center gap-1.5">
+								{#if hasPreviewToggle}
+									<div class="inline-flex rounded-md border border-border bg-muted/40 p-0.5">
+										<button
+											type="button"
+											onclick={() => (fileViewMode = 'preview')}
+											class="inline-flex cursor-pointer items-center gap-1 rounded px-2 py-0.5 text-xs font-medium transition {fileViewMode ===
+											'preview'
+												? 'bg-background text-foreground shadow-xs'
+												: 'text-muted-foreground hover:text-foreground'}"
+										>
+											<EyeIcon class="size-3" />
+											Preview
+										</button>
+										<button
+											type="button"
+											onclick={() => (fileViewMode = 'code')}
+											class="inline-flex cursor-pointer items-center gap-1 rounded px-2 py-0.5 text-xs font-medium transition {fileViewMode ===
+											'code'
+												? 'bg-background text-foreground shadow-xs'
+												: 'text-muted-foreground hover:text-foreground'}"
+										>
+											<CodeIcon class="size-3" />
+											Code
+										</button>
+									</div>
+								{/if}
+								{#if filePreview.kind === 'text'}
+									<Button
+										variant="ghost"
+										size="sm"
+										onclick={() =>
+											copyText(filePreview?.kind === 'text' ? filePreview.content : '', 'file')}
+									>
+										{#if copiedFile}
+											<CheckIcon class="size-3.5 text-emerald-500" />
+											Copied
+										{:else if !authRequired && !accessDenied}
+											<CopyIcon class="size-3.5" />
+											Copy
+										{/if}
+									</Button>
+								{:else if !authRequired && !accessDenied}
+									<a
+										href={selectedFileDownloadUrl}
+										download={selectedFileName}
+										class="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-foreground transition hover:bg-accent"
+									>
+										<DownloadIcon class="size-3.5" />
+										Download
+									</a>
+								{/if}
+							</div>
 						</div>
 
-						{#if filePreview.kind === 'text'}
+						{#if filePreview.kind === 'image'}
+							<div
+								class="min-h-0 flex-1 overflow-auto transition-opacity duration-150 {fileSlowLoading
+									? 'opacity-60'
+									: 'opacity-100'}"
+							>
+								<ImageViewer
+									src={filePreview.url}
+									alt={selectedFileName}
+									downloadName={selectedFileName}
+								/>
+							</div>
+						{:else if filePreview.kind === 'text' && isMarkdownFile && fileViewMode === 'preview'}
+							<div
+								class="min-h-0 flex-1 overflow-auto transition-opacity duration-150 {fileSlowLoading
+									? 'opacity-60'
+									: 'opacity-100'}"
+							>
+								<MarkdownViewer
+									content={filePreview.content}
+									{repo}
+									bookmark={selectedBookmark}
+									filePath={displayedFilePath}
+									{filePaths}
+									onSelectFile={(p) => openFile(p)}
+								/>
+							</div>
+						{:else if filePreview.kind === 'text' && isSvgFile && fileViewMode === 'preview'}
+							<div
+								class="min-h-0 flex-1 overflow-auto transition-opacity duration-150 {fileSlowLoading
+									? 'opacity-60'
+									: 'opacity-100'}"
+							>
+								<ImageViewer
+									src={selectedFileDownloadUrl}
+									alt={selectedFileName}
+									downloadName={selectedFileName}
+								/>
+							</div>
+						{:else if filePreview.kind === 'text'}
 							<div
 								class="min-h-0 flex-1 overflow-auto transition-opacity duration-150 {fileSlowLoading
 									? 'opacity-60'
@@ -511,7 +817,7 @@ sl push --to main --create</pre>
 							>
 								<PierreFileViewer name={displayedFilePath} contents={filePreview.content} />
 							</div>
-						{:else}
+						{:else if !authRequired && !accessDenied}
 							<div
 								class="flex flex-1 flex-col items-center justify-center p-8 text-center transition-opacity duration-150 {fileSlowLoading
 									? 'opacity-60'
@@ -548,13 +854,13 @@ sl push --to main --create</pre>
 					{/if}
 				</div>
 			</div>
-		{:else}
+		{:else if !authRequired && !accessDenied}
 			<div class="flex-1 overflow-y-auto">
 				{#if loading}
 					<div class="p-6 text-center text-sm text-muted-foreground">Loading commits...</div>
 				{:else if commits.length === 0}
 					<div class="p-6 text-center text-sm text-muted-foreground">No commits found.</div>
-				{:else}
+				{:else if !authRequired && !accessDenied}
 					<ul class="divide-y divide-border">
 						{#each commits as c (c.id)}
 							<li>
@@ -586,18 +892,50 @@ sl push --to main --create</pre>
 
 <!-- Clone Modal -->
 <Dialog.Root bind:open={cloneOpen}>
-	<Dialog.Content class="sm:max-w-md">
+	<Dialog.Content class="overflow-hidden sm:max-w-lg">
 		<Dialog.Header>
-			<Dialog.Title>Clone {repo}</Dialog.Title>
+			<Dialog.Title class="truncate">Clone {repo}</Dialog.Title>
 		</Dialog.Header>
 
-		<div class="space-y-3">
-			<div class="flex items-center justify-between gap-2 rounded-lg bg-zinc-950 px-3 py-2.5 font-mono text-xs text-zinc-100">
-				<span class="truncate">{cloneCommand}</span>
+		<div class="min-w-0 space-y-3">
+			<div class="inline-flex rounded-lg border border-border bg-muted/40 p-0.5 text-xs">
+				<button
+					type="button"
+					onclick={() => (cloneMode = 'sapling')}
+					class="cursor-pointer rounded-md px-3 py-1 font-medium transition {cloneMode === 'sapling'
+						? 'bg-background text-foreground shadow-xs'
+						: 'text-muted-foreground hover:text-foreground'}"
+				>
+					Sapling
+				</button>
+				<button
+					type="button"
+					onclick={() => (cloneMode = 'edenfs')}
+					class="cursor-pointer rounded-md px-3 py-1 font-medium transition {cloneMode === 'edenfs'
+						? 'bg-background text-foreground shadow-xs'
+						: 'text-muted-foreground hover:text-foreground'}"
+				>
+					EdenFS
+				</button>
+				{#if endpoints.git_enabled}
+					<button
+						type="button"
+						onclick={() => (cloneMode = 'git')}
+						class="cursor-pointer rounded-md px-3 py-1 font-medium transition {cloneMode === 'git'
+							? 'bg-background text-foreground shadow-xs'
+							: 'text-muted-foreground hover:text-foreground'}"
+					>
+						Git
+					</button>
+				{/if}
+			</div>
+
+			<div class="flex min-w-0 items-center justify-between gap-2 rounded-lg bg-zinc-950 px-3 py-2.5 font-mono text-xs text-zinc-100">
+				<span class="min-w-0 flex-1 overflow-x-auto whitespace-nowrap">{cloneCommand}</span>
 				<button
 					type="button"
 					onclick={() => copyText(cloneCommand, 'clone')}
-					class="shrink-0 text-zinc-400 hover:text-white"
+					class="shrink-0 cursor-pointer text-zinc-400 hover:text-white"
 					aria-label="Copy clone command"
 				>
 					{#if copiedClone}
@@ -607,8 +945,43 @@ sl push --to main --create</pre>
 					{/if}
 				</button>
 			</div>
+
+			{#if cloneMode === 'git' && endpoints.lfs_enabled}
+				<div class="min-w-0 space-y-1.5">
+					<span class="text-xs font-medium text-muted-foreground">Git LFS endpoint</span>
+					<div class="flex min-w-0 items-center justify-between gap-2 rounded-lg bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100">
+						<span class="min-w-0 flex-1 overflow-x-auto whitespace-nowrap">{lfsConfigCommand}</span>
+						<button
+							type="button"
+							onclick={() => copyText(lfsConfigCommand, 'lfs')}
+							class="shrink-0 cursor-pointer text-zinc-400 hover:text-white"
+							aria-label="Copy LFS config command"
+						>
+							{#if copiedLfs}
+								<CheckIcon class="size-4 text-emerald-400" />
+							{:else}
+								<CopyIcon class="size-4" />
+							{/if}
+						</button>
+					</div>
+				</div>
+			{/if}
+
 			<p class="text-xs text-muted-foreground">
-				Sign in from the sidebar and click <strong>Sapling Cert</strong> to mint your mTLS client certificate and generate <code class="font-mono">sapling.conf</code>.
+				Need to authenticate? Run the{' '}
+				<a
+					href={`/setup?client=${cloneMode === 'git' ? 'git' : 'sapling'}&repo=${encodeURIComponent(repo)}`}
+					onclick={() => (cloneOpen = false)}
+					class="font-medium text-foreground underline underline-offset-2 hover:opacity-80"
+				>
+					Auth setup guide
+				</a>{' '}
+				to generate an access token and configure{' '}
+				{#if cloneMode === 'git'}
+					<code class="font-mono">~/.gitconfig</code>.
+				{:else}
+					<code class="font-mono">sapling.conf</code>.
+				{/if}
 			</p>
 		</div>
 	</Dialog.Content>
@@ -646,7 +1019,7 @@ sl push --to main --create</pre>
 				>
 					{#if copiedLink}
 						<CheckIcon class="size-3.5 text-emerald-400" />
-					{:else}
+					{:else if !authRequired && !accessDenied}
 						<LinkIcon class="size-3.5" />
 					{/if}
 				</button>
@@ -699,7 +1072,7 @@ sl push --to main --create</pre>
 				<div class="flex h-full items-center justify-center font-mono text-xs text-zinc-500">
 					Loading diff...
 				</div>
-			{:else}
+			{:else if !authRequired && !accessDenied}
 				<PierreDiffViewer patch={diffText} {diffStyle} />
 			{/if}
 		</div>

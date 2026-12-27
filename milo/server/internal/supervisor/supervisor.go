@@ -2,13 +2,19 @@ package supervisor
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -51,6 +57,7 @@ type managedService struct {
 	name         string
 	state        State
 	cmd          *exec.Cmd
+	httpSrv      *http.Server
 	pid          int
 	address      string
 	cmdDisplay   string
@@ -126,7 +133,7 @@ func (m *managedService) subscribe() (chan LogEntry, func()) {
 	}
 }
 
-// Supervisor manages the lifecycle of SLAPI, SCS, Admin UI, and Forge UI.
+// Supervisor manages the lifecycle of SLAPI, SCS, Git, LFS, Admin UI, and Forge UI.
 type Supervisor struct {
 	mu       sync.RWMutex
 	cfg      *config.MiloConfig
@@ -136,7 +143,7 @@ type Supervisor struct {
 }
 
 func New(cfg *config.MiloConfig, kr *tinkcrypto.Keyring) *Supervisor {
-	order := []string{"slapi", "scs", "admin", "forge"}
+	order := []string{"slapi", "scs", "git", "lfs", "admin", "forge"}
 	svcs := make(map[string]*managedService, len(order))
 	for _, name := range order {
 		svcs[name] = newManagedService(name)
@@ -212,6 +219,10 @@ func serviceMeta(name string, cfg *config.MiloConfig) (enabled bool, addr string
 		return cfg.Services.SLAPI.Enabled, fmt.Sprintf("https://%s:%d", cfg.Services.SLAPI.Host, cfg.Services.SLAPI.Port)
 	case "scs":
 		return cfg.Services.SCS.Enabled, fmt.Sprintf("%s:%d", cfg.Services.SCS.Host, cfg.Services.SCS.Port)
+	case "git":
+		return cfg.Services.Git.Enabled, fmt.Sprintf("https://%s:%d", cfg.Services.Git.Host, cfg.Services.Git.Port)
+	case "lfs":
+		return cfg.Services.LFS.Enabled, fmt.Sprintf("https://%s:%d", cfg.Services.LFS.Host, cfg.Services.LFS.Port)
 	case "admin":
 		return cfg.Services.Admin.Enabled, fmt.Sprintf("http://127.0.0.1:%d", cfg.Services.Admin.Port)
 	case "forge":
@@ -240,6 +251,17 @@ func (s *Supervisor) Start(name string) error {
 	m.state = StateStarting
 	m.lastError = ""
 	m.mu.Unlock()
+
+	// Serve built Admin / Forge SPAs directly in-process (0 extra Node/Vite RAM)
+	// unless MILO_DEV_UI=1 is set or build/index.html has not been built yet.
+	if os.Getenv("MILO_DEV_UI") != "1" {
+		if ui, ok := webUIConfigFor(name, cfg); ok {
+			buildDir := filepath.Join(ui.Dir, "build")
+			if st, err := os.Stat(filepath.Join(buildDir, "index.html")); err == nil && !st.IsDir() {
+				return s.startStaticUI(m, name, buildDir, ui.Port, cfg.ListenAddr)
+			}
+		}
+	}
 
 	cmd, addr, err := s.buildCommand(name, cfg)
 	if err != nil {
@@ -370,6 +392,21 @@ func (s *Supervisor) Stop(name string) error {
 	}
 
 	m.mu.Lock()
+	if m.httpSrv != nil {
+		srv := m.httpSrv
+		doneCh := m.doneCh
+		m.state = StateStopped
+		m.mu.Unlock()
+
+		m.appendLog("system", fmt.Sprintf("stopping %s (static)", name))
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		if doneCh != nil {
+			<-doneCh
+		}
+		return nil
+	}
 	if m.cmd == nil || m.pid == 0 {
 		m.state = StateStopped
 		m.mu.Unlock()
@@ -476,6 +513,9 @@ func (s *Supervisor) buildCommand(name string, cfg *config.MiloConfig) (*exec.Cm
 		}
 		cmd := exec.Command(cfg.Binaries.Mononoke, args...)
 		cmd.Env = append(os.Environ(), "RUST_LOG=info,repo_factory=warn,warm_bookmarks_cache=warn")
+		if cnf, err := ensureOpenSSLCompatConfig(cfg.CertsDir()); err == nil {
+			cmd.Env = append(cmd.Env, "OPENSSL_CONF="+cnf)
+		}
 		return cmd, "https://" + listen, nil
 
 	case "scs":
@@ -496,6 +536,96 @@ func (s *Supervisor) buildCommand(name string, cfg *config.MiloConfig) (*exec.Cm
 		cmd := exec.Command(cfg.Binaries.SCSServer, args...)
 		cmd.Env = append(os.Environ(), "RUST_LOG=info,repo_factory=warn,warm_bookmarks_cache=warn")
 		return cmd, fmt.Sprintf("%s:%d", cfg.Services.SCS.Host, cfg.Services.SCS.Port), nil
+
+	case "git":
+		if cfg.Binaries.GitServer == "" {
+			return nil, "", fmt.Errorf("git_server binary is not configured")
+		}
+		if err := config.GenerateMononokeConfig(cfg); err != nil {
+			return nil, "", fmt.Errorf("generate mononoke config: %w", err)
+		}
+		ca := cfg.EffectiveTLSCA()
+		caKey := cfg.EffectiveTLSCAKey()
+		cert := cfg.EffectiveTLSCert()
+		key := cfg.EffectiveTLSKey()
+		if err := certs.EnsureDevCerts(s.kr, ca, caKey, cert, key); err != nil {
+			return nil, "", fmt.Errorf("ensure TLS certs: %w", err)
+		}
+		args := []string{
+			"--config", cfg.MononokeConfigDir(),
+			"--deployment", cfg.DeploymentName,
+			"--local-configerator-path", cfg.LocalConfigeratorDir(),
+			"--just-knobs-config-path", "just_knobs.json",
+			"--cache-mode", "disabled",
+			"--listen-host", cfg.Services.Git.Host,
+			"--listen-port", strconv.Itoa(cfg.Services.Git.Port),
+			"--tls-ca", ca,
+			"--tls-certificate", cert,
+			"--tls-private-key", key,
+			"--disable-bookmark-cache-warming",
+			"--internal-lfs",
+		}
+		if _, err := os.Stat(cfg.ACLFilePath()); err == nil {
+			args = append(args, "--acl-file", cfg.ACLFilePath())
+		}
+		if cfg.Services.Git.ReadOnly {
+			args = append(args, "--readonly")
+		}
+		cmd := exec.Command(cfg.Binaries.GitServer, args...)
+		cmd.Env = append(os.Environ(), "RUST_LOG=info,repo_factory=warn,warm_bookmarks_cache=warn")
+		if cnf, err := ensureOpenSSLCompatConfig(cfg.CertsDir()); err == nil {
+			cmd.Env = append(cmd.Env, "OPENSSL_CONF="+cnf)
+		}
+		return cmd, fmt.Sprintf("https://%s:%d", cfg.Services.Git.Host, cfg.Services.Git.Port), nil
+
+	case "lfs":
+		if cfg.Binaries.LFSServer == "" {
+			return nil, "", fmt.Errorf("lfs_server binary is not configured")
+		}
+		if err := config.GenerateMononokeConfig(cfg); err != nil {
+			return nil, "", fmt.Errorf("generate mononoke config: %w", err)
+		}
+		ca := cfg.EffectiveTLSCA()
+		caKey := cfg.EffectiveTLSCAKey()
+		cert := cfg.EffectiveTLSCert()
+		key := cfg.EffectiveTLSKey()
+		if err := certs.EnsureDevCerts(s.kr, ca, caKey, cert, key); err != nil {
+			return nil, "", fmt.Errorf("ensure TLS certs: %w", err)
+		}
+		selfURL := fmt.Sprintf("https://%s:%d", cfg.Services.LFS.Host, cfg.Services.LFS.Port)
+		if cfg.Services.LFS.PublicURL != "" {
+			selfURL = strings.TrimRight(cfg.Services.LFS.PublicURL, "/")
+		}
+		args := []string{
+			"--config", cfg.MononokeConfigDir(),
+			"--deployment", cfg.DeploymentName,
+			"--local-configerator-path", cfg.LocalConfigeratorDir(),
+			"--just-knobs-config-path", "just_knobs.json",
+			"--cache-mode", "disabled",
+			"--listen-host", cfg.Services.LFS.Host,
+			"--listen-port", strconv.Itoa(cfg.Services.LFS.Port),
+			"--tls-ca", ca,
+			"--tls-certificate", cert,
+			"--tls-private-key", key,
+			"--dont-require-client-info",
+			"--git-blob-upload-allowed",
+		}
+		if _, err := os.Stat(cfg.ACLFilePath()); err == nil {
+			args = append(args, "--acl-file", cfg.ACLFilePath())
+		}
+		if cfg.Services.LFS.ReadOnly {
+			args = append(args, "--readonly")
+		}
+		if cfg.Services.LFS.MaxUploadSize > 0 {
+			args = append(args, "--max-upload-size", strconv.FormatInt(cfg.Services.LFS.MaxUploadSize, 10))
+		}
+		args = append(args, selfURL)
+		cmd := exec.Command(cfg.Binaries.LFSServer, args...)
+		cmd.Env = append(os.Environ(), "RUST_LOG=info,repo_factory=warn,warm_bookmarks_cache=warn")
+		if cnf, err := ensureOpenSSLCompatConfig(cfg.CertsDir()); err == nil {
+			cmd.Env = append(cmd.Env, "OPENSSL_CONF="+cnf)
+		}
+		return cmd, selfURL, nil
 
 	case "admin":
 		return buildWebUICommand(cfg.Services.Admin, cfg.ListenAddr)
@@ -526,4 +656,133 @@ func buildWebUICommand(ui config.WebUIConfig, apiAddr string) (*exec.Cmd, string
 		fmt.Sprintf("PUBLIC_MILO_API_URL=http://%s", apiAddr),
 	)
 	return cmd, fmt.Sprintf("http://127.0.0.1:%d", ui.Port), nil
+}
+
+func webUIConfigFor(name string, cfg *config.MiloConfig) (config.WebUIConfig, bool) {
+	switch name {
+	case "admin":
+		return cfg.Services.Admin, cfg.Services.Admin.Dir != ""
+	case "forge":
+		return cfg.Services.Forge, cfg.Services.Forge.Dir != ""
+	default:
+		return config.WebUIConfig{}, false
+	}
+}
+
+func (s *Supervisor) startStaticUI(m *managedService, name, buildDir string, port int, apiAddr string) error {
+	listenAddr := fmt.Sprintf("127.0.0.1:%d", port)
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return s.failStart(m, fmt.Errorf("listen %s (%s): %w", name, listenAddr, err))
+	}
+
+	srv := &http.Server{
+		Handler:           spaHandler(buildDir, apiAddr),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	now := time.Now().UTC()
+	doneCh := make(chan struct{})
+	url := "http://" + listenAddr
+
+	m.mu.Lock()
+	m.cmd = nil
+	m.httpSrv = srv
+	m.pid = 0
+	m.address = url
+	m.cmdDisplay = "static:" + buildDir
+	m.startedAt = &now
+	m.stoppedAt = nil
+	m.lastExitCode = nil
+	m.lastError = ""
+	m.state = StateRunning
+	m.doneCh = doneCh
+	m.mu.Unlock()
+
+	m.appendLog("system", fmt.Sprintf("started %s (static): serving %s on %s", name, buildDir, url))
+
+	go func() {
+		serveErr := srv.Serve(ln)
+		stoppedAt := time.Now().UTC()
+		m.mu.Lock()
+		wasStopping := m.state == StateStopped
+		m.httpSrv = nil
+		m.stoppedAt = &stoppedAt
+		if !wasStopping && serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			m.state = StateFailed
+			m.lastError = serveErr.Error()
+		} else {
+			m.state = StateStopped
+		}
+		m.mu.Unlock()
+		m.appendLog("system", fmt.Sprintf("stopped %s (static)", name))
+		close(doneCh)
+	}()
+
+	return nil
+}
+
+func spaHandler(buildDir, apiAddr string) http.Handler {
+	cleanRoot := filepath.Clean(buildDir)
+	indexPath := filepath.Join(cleanRoot, "index.html")
+
+	var apiProxy *httputil.ReverseProxy
+	if apiAddr != "" {
+		raw := apiAddr
+		if !strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "https://") {
+			raw = "http://" + raw
+		}
+		if target, err := url.Parse(raw); err == nil {
+			apiProxy = httputil.NewSingleHostReverseProxy(target)
+			apiProxy.FlushInterval = -1 // Stream SSE log responses immediately
+		}
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if apiProxy != nil && (r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/")) {
+			apiProxy.ServeHTTP(w, r)
+			return
+		}
+		rel := strings.TrimPrefix(filepath.Clean("/"+r.URL.Path), "/")
+		if rel != "" && rel != "." {
+			candidate := filepath.Join(cleanRoot, rel)
+			if strings.HasPrefix(candidate, cleanRoot+string(filepath.Separator)) {
+				if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+					if strings.HasPrefix(rel, "_app/immutable/") {
+						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+					}
+					http.ServeFile(w, r, candidate)
+					return
+				}
+			}
+		}
+		w.Header().Set("Cache-Control", "no-cache")
+		http.ServeFile(w, r, indexPath)
+	})
+}
+
+// ensureOpenSSLCompatConfig writes an OpenSSL config capping TLS to 1.2 for
+// git_server and lfs_server so macOS Apple Git / curl (LibreSSL 3.3.6) can
+// complete mTLS handshakes without hitting LibreSSL's TLS 1.3 CertificateRequest
+// decode bug against OpenSSL 3.x.
+func ensureOpenSSLCompatConfig(certsDir string) (string, error) {
+	if err := os.MkdirAll(certsDir, 0o755); err != nil {
+		return "", err
+	}
+	p := filepath.Join(certsDir, "openssl-mtls.cnf")
+	const content = `openssl_conf = openssl_init
+
+[openssl_init]
+ssl_conf = ssl_sect
+
+[ssl_sect]
+system_default = system_default_sect
+
+[system_default_sect]
+MaxProtocol = TLSv1.2
+`
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		return "", err
+	}
+	return p, nil
 }

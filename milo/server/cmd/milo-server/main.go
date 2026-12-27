@@ -16,6 +16,7 @@ import (
 	"milo/server/internal/auth"
 	"milo/server/internal/certs"
 	"milo/server/internal/config"
+	"milo/server/internal/metrics"
 	"milo/server/internal/supervisor"
 	"milo/server/internal/tinkcrypto"
 )
@@ -31,7 +32,7 @@ func main() {
 	listenFlag := flag.String("listen", "", "HTTP listen address (overrides milo.json, default 127.0.0.1:8080)")
 	rootFlag := flag.String("root-dir", defaultRoot, "Workspace root directory (used to auto-discover binaries and web UIs)")
 	dataFlag := flag.String("data-dir", defaultData, "Directory for milo.json, Mononoke configs, SQLite/blob storage, certs, and logs")
-	autoStart := flag.Bool("auto-start", false, "Automatically start enabled services (slapi, scs, admin, forge) on boot")
+	autoStart := flag.Bool("auto-start", false, "Automatically start enabled services (slapi, scs, git, lfs, admin, forge) on boot")
 	flag.Parse()
 
 	cfg, err := config.LoadOrInit(*rootFlag, *dataFlag)
@@ -81,7 +82,20 @@ func main() {
 		}
 	}
 
-	apiSrv := api.New(cfg, sup, authStore, kr)
+	collector := metrics.NewCollector(cfg.DataDir, func() map[string]int {
+		pids := make(map[string]int)
+		for _, svc := range sup.List() {
+			if svc.PID > 0 {
+				pids[svc.Name] = svc.PID
+			}
+		}
+		return pids
+	}, 60)
+	collector.Start(2 * time.Second)
+	defer collector.Stop()
+
+	apiSrv := api.New(cfg, sup, authStore, kr, collector)
+	apiSrv.StartBookmarkSyncLoop()
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           apiSrv.Handler(),
@@ -104,6 +118,8 @@ func main() {
 	log.Printf("  mononoke binary: %s", cfg.Binaries.Mononoke)
 	log.Printf("  scs_server binary: %s", cfg.Binaries.SCSServer)
 	log.Printf("  scsc binary: %s", cfg.Binaries.SCSC)
+	log.Printf("  git_server binary: %s", cfg.Binaries.GitServer)
+	log.Printf("  lfs_server binary: %s", cfg.Binaries.LFSServer)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("http server: %v", err)
 	}

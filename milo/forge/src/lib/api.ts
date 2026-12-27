@@ -13,6 +13,39 @@ export interface MintedCertResponse {
 	key_pem: string;
 	ca_pem: string;
 	sapling_config: string;
+	git_config?: string;
+}
+
+export interface MintedTokenResponse {
+	username: string;
+	token: string;
+	expires_at: string;
+	sapling_config: string;
+	git_config?: string;
+}
+
+export interface ForgeEndpoints {
+	slapi_url: string;
+	git_url: string;
+	lfs_url: string;
+	git_enabled: boolean;
+	lfs_enabled: boolean;
+}
+
+export interface ForgeRepoMeta {
+	name: string;
+	description?: string;
+	visibility: 'private' | 'public';
+	readonly: boolean;
+}
+
+export class ApiError extends Error {
+	status: number;
+	constructor(status: number, message: string) {
+		super(message);
+		this.name = 'ApiError';
+		this.status = status;
+	}
 }
 
 export interface TreeEntry {
@@ -37,8 +70,41 @@ export interface CommitEntry {
 
 export type FilePreview =
 	| { kind: 'text'; content: string; size: number }
+	| { kind: 'image'; url: string; size: number | null; mime: string }
 	| { kind: 'binary'; size: number | null; label: string }
 	| { kind: 'too_large'; size: number | null };
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+	'.png': 'image/png',
+	'.jpg': 'image/jpeg',
+	'.jpeg': 'image/jpeg',
+	'.gif': 'image/gif',
+	'.webp': 'image/webp',
+	'.ico': 'image/x-icon',
+	'.bmp': 'image/bmp',
+	'.avif': 'image/avif'
+};
+
+export function getBinaryImageMime(path: string): string | null {
+	const dot = path.lastIndexOf('.');
+	if (dot < 0) return null;
+	return IMAGE_MIME_BY_EXT[path.slice(dot).toLowerCase()] ?? null;
+}
+
+export function isMarkdownPath(path: string): boolean {
+	const lower = path.toLowerCase();
+	return (
+		lower.endsWith('.md') ||
+		lower.endsWith('.mdx') ||
+		lower.endsWith('.markdown') ||
+		lower.endsWith('.mdown') ||
+		lower.endsWith('.mkd')
+	);
+}
+
+export function isSvgPath(path: string): boolean {
+	return path.toLowerCase().endsWith('.svg');
+}
 
 const MAX_PREVIEW_BYTES = 512 * 1024; // 512 KB
 
@@ -108,7 +174,7 @@ function detectBinary(bytes: Uint8Array): string | null {
 	return null;
 }
 
-const DEFAULT_API_BASE = 'http://127.0.0.1:8080';
+const DEFAULT_API_BASE = '';
 const STORAGE_KEY = 'milo_api_base';
 
 export function getApiBase(): string {
@@ -140,7 +206,7 @@ async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
 			typeof parsed === 'object' && parsed !== null && 'error' in parsed
 				? String((parsed as { error: unknown }).error)
 				: `HTTP ${res.status}`;
-		throw new Error(msg);
+		throw new ApiError(res.status, msg);
 	}
 	return parsed as T;
 }
@@ -149,13 +215,14 @@ async function requestText(path: string): Promise<string> {
 	const res = await fetch(`${getApiBase()}${path}`, { credentials: 'include' });
 	const text = await res.text();
 	if (!res.ok) {
+		let msg = text || `HTTP ${res.status}`;
 		try {
 			const parsed = JSON.parse(text) as { error?: string };
-			throw new Error(parsed.error || `HTTP ${res.status}`);
-		} catch (e) {
-			if (e instanceof Error && e.message) throw e;
-			throw new Error(text || `HTTP ${res.status}`);
+			if (parsed.error) msg = parsed.error;
+		} catch {
+			// keep raw text
 		}
+		throw new ApiError(res.status, msg);
 	}
 	return text;
 }
@@ -192,17 +259,44 @@ export const forgeApi = {
 			body: JSON.stringify({ username, password })
 		}),
 	logout: () => requestJSON<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+	resetCredentials: (new_username: string, new_password: string) =>
+		requestJSON<{ user: AuthUser }>('/api/auth/reset-credentials', {
+			method: 'POST',
+			body: JSON.stringify({ new_username, new_password })
+		}),
 	mintCert: (body: { username?: string; password?: string; ttl_days?: number }) =>
 		requestJSON<MintedCertResponse>('/api/auth/mint-cert', {
 			method: 'POST',
 			body: JSON.stringify(body)
 		}),
+	mintToken: (body: { username?: string; password?: string; ttl_days?: number }) =>
+		requestJSON<MintedTokenResponse>('/api/auth/mint-token', {
+			method: 'POST',
+			body: JSON.stringify(body)
+		}),
+	getEndpoints: () => requestJSON<ForgeEndpoints>('/api/forge/endpoints'),
 
 	async listRepos(): Promise<string[]> {
 		const raw = await requestJSON<{ repos?: string[] } | string[]>('/api/forge/repos');
 		if (Array.isArray(raw)) return raw;
 		return raw.repos ?? [];
 	},
+
+	async listRepoMeta(): Promise<ForgeRepoMeta[]> {
+		const raw = await requestJSON<{ repos?: string[]; repo_meta?: ForgeRepoMeta[] } | string[]>(
+			'/api/forge/repos'
+		);
+		if (Array.isArray(raw)) {
+			return raw.map((name) => ({ name, visibility: 'private', readonly: false }));
+		}
+		if (Array.isArray(raw.repo_meta)) {
+			return raw.repo_meta;
+		}
+		return (raw.repos ?? []).map((name) => ({ name, visibility: 'private', readonly: false }));
+	},
+
+	getRepoMeta: (repo: string) =>
+		requestJSON<ForgeRepoMeta>(`/api/forge/repos/${encodeURIComponent(repo)}/meta`),
 
 	async listBookmarks(repo: string): Promise<BookmarkEntry[]> {
 		const raw = await requestJSON<unknown>(
@@ -323,6 +417,19 @@ export const forgeApi = {
 		const headerLen = res.headers.get('content-length');
 		const contentLength = headerLen ? Number.parseInt(headerLen, 10) : null;
 		const validLength = contentLength !== null && Number.isFinite(contentLength) ? contentLength : null;
+
+		const imageMime = getBinaryImageMime(opts.path);
+		if (imageMime) {
+			if (res.body) {
+				await res.body.cancel().catch(() => {});
+			}
+			return {
+				kind: 'image',
+				url: this.getFileUrl(repo, opts),
+				size: validLength,
+				mime: imageMime
+			};
+		}
 
 		if (!res.body) {
 			const buf = new Uint8Array(await res.arrayBuffer());

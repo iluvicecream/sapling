@@ -9,6 +9,7 @@
 	import MoonIcon from '@lucide/svelte/icons/moon';
 	import LogInIcon from '@lucide/svelte/icons/log-in';
 	import LogOutIcon from '@lucide/svelte/icons/log-out';
+	import UserIcon from '@lucide/svelte/icons/user';
 
 	interface Props {
 		user: AuthUser | null;
@@ -16,11 +17,10 @@
 		dark: boolean;
 		onToggleTheme: () => void;
 		onOpenLogin: () => void;
-		onOpenMintCert: () => void;
 		onLogout: () => void;
 	}
 
-	let { user, repos, dark, onToggleTheme, onOpenLogin, onOpenMintCert, onLogout }: Props = $props();
+	let { user, repos, dark, onToggleTheme, onOpenLogin, onLogout }: Props = $props();
 
 	let logoWave = $state(false);
 	let waveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -201,9 +201,16 @@
 				<Sidebar.Menu>
 					{#if user}
 						<Sidebar.MenuItem>
-							<Sidebar.MenuButton tooltipContent="Sapling Cert" onclick={onOpenMintCert}>
-								<KeyRoundIcon />
-								<span>Sapling Cert</span>
+							<Sidebar.MenuButton
+								isActive={page.url.pathname === '/setup'}
+								tooltipContent="Auth Setup"
+							>
+								{#snippet child({ props })}
+									<a href={resolve('/setup')} {...props}>
+										<KeyRoundIcon />
+										<span>Auth Setup</span>
+									</a>
+								{/snippet}
 							</Sidebar.MenuButton>
 						</Sidebar.MenuItem>
 					{/if}
@@ -230,9 +237,12 @@
 	<Sidebar.Footer class="border-t border-sidebar-border p-2">
 		{#if user}
 			<div class="flex items-center justify-between gap-2 px-1 group-data-[collapsible=icon]:justify-center">
-				<span class="truncate text-xs font-medium text-sidebar-foreground/80 group-data-[collapsible=icon]:hidden">
-					{user.username}
-				</span>
+				<div class="flex min-w-0 items-center gap-2 text-sidebar-foreground/80 group-data-[collapsible=icon]:hidden">
+					<UserIcon class="size-4 shrink-0 text-sidebar-foreground/60" />
+					<span class="truncate text-xs font-medium">
+						{user.username}
+					</span>
+				</div>
 				<button
 					type="button"
 					onclick={onLogout}
