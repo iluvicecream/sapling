@@ -5,6 +5,7 @@ oncall("scm_server_infra")
 rust_library(
     name = "commit_graph",
     srcs = glob(["src/**/*.rs"]),
+    named_deps = {"smallvec_v1": "fbsource//third-party/rust:smallvec-1"},
     test_deps = [
         "fbsource//third-party/rust:maplit",
         "//common/rust/shed/fbinit:fbinit",
