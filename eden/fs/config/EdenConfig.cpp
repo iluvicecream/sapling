@@ -17,6 +17,7 @@
 
 #include "eden/common/utils/Bug.h"
 #include "eden/common/utils/EnumValue.h"
+#include "eden/fs/config/DynamicConfigSource.h"
 
 namespace facebook::eden {
 
@@ -89,11 +90,7 @@ std::string EdenConfig::toString(ConfigSourceType cs) const {
     case ConfigSourceType::Dynamic:
     case ConfigSourceType::SystemConfig:
     case ConfigSourceType::UserConfig:
-      if (const auto& source = configSources_[ConfigSettingBase::getIdx(cs)]) {
-        return source->getSourcePath();
-      } else {
-        return "";
-      }
+      return toSourcePath(cs);
     case ConfigSourceType::CommandLine:
       return "command-line";
   }
@@ -101,26 +98,33 @@ std::string EdenConfig::toString(ConfigSourceType cs) const {
       "invalid config source value: {}", enumValue(cs));
 }
 
+// migration only, will be removed after cutoff
+std::shared_ptr<const EdenConfig> EdenConfig::getConfigManagerProbe() const {
+  const auto& source =
+      configSources_[ConfigSettingBase::getIdx(ConfigSourceType::Dynamic)];
+  auto* dynamic = dynamic_cast<DynamicConfigSource*>(source.get());
+  return dynamic ? dynamic->getProbe() : nullptr;
+}
+
 EdenConfigData EdenConfig::toThriftConfigData() const {
   EdenConfigData result;
+  const auto probe = getConfigManagerProbe();
   for (const auto& [sectionName, section] : configMap_) {
-    for (const auto& [key, setting] : section) {
+    // migration only, will be removed after cutoff
+    const auto& owner = probe && sectionName == "config" ? *probe : *this;
+    for (const auto& [key, setting] : owner.configMap_.at(sectionName)) {
       auto keyName = fmt::format("{}:{}", sectionName, key);
       auto& configValue = result.values()[keyName];
       configValue.parsedValue() = setting->getStringValue();
       configValue.sourceType() = setting->getSourceType();
-      configValue.sourcePath() = toSourcePath(setting->getSourceType());
+      configValue.sourcePath() = owner.toSourcePath(setting->getSourceType());
     }
   }
   return result;
 }
 
 std::string EdenConfig::toSourcePath(ConfigSourceType cs) const {
-  if (const auto& source = configSources_[ConfigSettingBase::getIdx(cs)]) {
-    return source->getSourcePath();
-  } else {
-    return {};
-  }
+  return sourcePaths_[ConfigSettingBase::getIdx(cs)];
 }
 
 EdenConfig::EdenConfig(
@@ -159,6 +163,7 @@ EdenConfig::EdenConfig(const EdenConfig& source)
     : systemConfigDir_{source.systemConfigDir_} {
   substitutions_ = source.substitutions_;
   configSources_ = source.configSources_;
+  sourcePaths_ = source.sourcePaths_;
 
   // Copy each ConfigSetting from source.
   for (const auto& [section, sectionMap] : source.configMap_) {
@@ -181,10 +186,16 @@ std::optional<std::string> EdenConfig::getValueByFullKey(
   return std::nullopt;
 }
 
+void EdenConfig::reloadSource(ConfigSource& source) {
+  source.reload(*substitutions_, configMap_);
+  sourcePaths_[ConfigSettingBase::getIdx(source.getSourceType())] =
+      source.getSourcePath();
+}
+
 void EdenConfig::reload() {
   for (const auto& source : configSources_) {
     if (source) {
-      source->reload(*substitutions_, configMap_);
+      reloadSource(*source);
     }
   }
 }
@@ -194,7 +205,7 @@ void EdenConfig::replaceSource(std::shared_ptr<ConfigSource> source) {
   XCHECK_NE(ConfigSourceType::Default, type)
       << "May not provide a ConfigSource of type Default. Default is prepopulated.";
   clearAll(type);
-  source->reload(*substitutions_, configMap_);
+  reloadSource(*source);
   configSources_[ConfigSettingBase::getIdx(type)] = std::move(source);
 }
 
@@ -210,7 +221,7 @@ std::shared_ptr<const EdenConfig> EdenConfig::maybeReload() const {
           newConfig = std::make_shared<EdenConfig>(*this);
         }
         newConfig->clearAll(source->getSourceType());
-        source->reload(*newConfig->substitutions_, newConfig->configMap_);
+        newConfig->reloadSource(*source);
       }
     }
   }

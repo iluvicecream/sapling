@@ -29,8 +29,12 @@
 //! This crate provides a pay-for-use, opt-in Rust integration for the
 //! `channel_pipeline` framework. It lets you write a pipeline handler in Rust
 //! that participates in a C++ pipeline, either synchronously or as a coroutine.
-//! All callbacks arrive on the pipeline's EventBase thread with a borrowed,
-//! non-escapable [`CallbackContext`] that is structurally `!Send`/`!Sync`.
+//! You can also write the tail endpoint of a pipeline in Rust.
+//!
+//! All callbacks arrive on the pipeline's EventBase thread. The callbacks of a
+//! handler get a borrowed, non-escapable [`CallbackContext`], and the read
+//! callbacks of a tail get a [`TailContext`]. Both types are structurally
+//! `!Send`/`!Sync`.
 //!
 //! # Scope
 //!
@@ -45,8 +49,9 @@
 //!   into a move-only, two-word [`ContextHandle`] that is safe to send to
 //!   another thread. Its consuming `fire_read`, `fire_write`, and
 //!   `fire_exception` resume the pipeline from that position, executing inline
-//!   when called on the EventBase and enqueueing otherwise. RAII destruction
-//!   releases the native guard, so a dropped handle cannot leak the pipeline.
+//!   when called on the EventBase while its loop runs, and enqueueing otherwise.
+//!   RAII destruction releases the native guard, so a dropped handle cannot leak
+//!   the pipeline.
 //! - [`CallbackContext::spawn`] starts a `Send + 'static` Rust future on the
 //!   pipeline's own EventBase. The first poll runs inline in the current
 //!   callback, so an already-ready future never leaves the callback frame;
@@ -146,6 +151,7 @@
 //! | [`RustHandler`] | Trait to implement for your handler |
 //! | [`box_handler`] | Type-erases a handler for a downstream CXX factory |
 //! | [`CallbackContext`] | Borrowed pipeline context — `!Send`, `!Sync`, non-escapable |
+//! | [`TailContext`] | Borrowed pipeline access of a tail endpoint — `!Send`, `!Sync`, non-escapable |
 //! | [`ContextHandle`] | Move-only captured pipeline position; consuming `fire_read`/`fire_write`/`fire_exception` |
 //! | [`DeferredRead`] | Move-only suspended inbound message plus its exact pipeline continuation |
 //! | [`RustTypeErasedBox`] | Borrowed, type-erased message box; recover the value with `take::<T>()` |
@@ -174,7 +180,11 @@
 //!
 //! Benchmarked under `opt-clang-lto` on a micro-benchmark pipeline
 //! (noop head → `RustHandler<NoopHandler>` → noop tail), 100,000 iterations ×
-//! 10 repetitions (run `fbcode//thrift/lib/rust/channel_pipeline:channel_pipeline_bench`):
+//! 10 repetitions (run `fbcode//thrift/lib/rust/channel_pipeline:channel_pipeline_bench`).
+//!
+//! Since these runs, a task takes a `KeepAlive` of its EventBase if its future
+//! suspends, and a task of a tail always takes one. The `KeepAlive` costs about
+//! 23 ns, which the table does not include:
 //!
 //! | Metric | Median |
 //! |--------|--------|
@@ -255,23 +265,27 @@ pub mod context;
 mod coro_handler;
 pub mod erased;
 mod event_base;
+mod event_base_scheduler;
 pub mod ffi;
 pub mod handler;
 mod tail;
+mod tail_ffi;
+mod tail_test;
 
 #[cfg(test)]
 mod context_test;
+#[cfg(doctest)]
+mod tail_compile_fail_test;
 
 pub use adapter::BytesPtr;
 pub use adapter::RustMessageAdapter;
 pub use context::CallbackContext;
 pub use context::ContextHandle;
 pub use context::DeferredRead;
-pub use context::LocalContextHandle;
-pub use context::LocalContextOutboundMessageAdapter;
 pub use context::LocalPipelineContext;
 pub use context::OutboundMessageAdapter;
 pub use context::PipelineError;
+pub use context::TailContext;
 pub use coro_handler::ContextReadMessage;
 pub use coro_handler::ContextWriteMessage;
 pub use coro_handler::CoroExceptionHandle;
