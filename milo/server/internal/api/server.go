@@ -357,6 +357,7 @@ func (s *Server) handleCreateRepo(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = auth.GenerateACLFile(s.cfg, s.auth.AllUsers())
 	s.sup.UpdateConfig(s.cfg)
+	s.reloadMononokeServices(true)
 	writeJSON(w, http.StatusCreated, req)
 }
 
@@ -429,6 +430,7 @@ func (s *Server) handleUpdateRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.sup.UpdateConfig(s.cfg)
+	s.reloadMononokeServices(false)
 	writeJSON(w, http.StatusOK, repo)
 }
 
@@ -479,6 +481,7 @@ func (s *Server) handleDeleteRepo(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = auth.GenerateACLFile(s.cfg, s.auth.AllUsers())
 	s.sup.UpdateConfig(s.cfg)
+	s.reloadMononokeServices(true)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": name})
 }
 
@@ -931,6 +934,7 @@ func (s *Server) handleResetCredentials(w http.ResponseWriter, r *http.Request) 
 	cfg := s.cfg
 	s.mu.RUnlock()
 	_ = auth.GenerateACLFile(cfg, s.auth.AllUsers())
+	s.reloadMononokeServices(false)
 
 	// Issue a fresh Tink JWT session for the updated credentials.
 	newSess, err := s.auth.CreateSession(user.Username, user.Role, 7*24*time.Hour)
@@ -1214,6 +1218,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.reloadMononokeServices(false)
 	writeJSON(w, http.StatusCreated, user)
 }
 
@@ -1227,10 +1232,35 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfg
 	s.mu.RUnlock()
 	_ = auth.GenerateACLFile(cfg, s.auth.AllUsers())
+	s.reloadMononokeServices(false)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": username})
 }
 
 // --- Helpers ---
+
+// reloadMononokeServices restarts any currently running Mononoke services that
+// read acls.json / repo configs at startup (slapi, git, lfs, and optionally scs)
+// so ACL and repository changes take effect immediately without manual restarts.
+func (s *Server) reloadMononokeServices(includeSCS bool) {
+	if s.sup == nil {
+		return
+	}
+	names := []string{"slapi", "git", "lfs"}
+	if includeSCS {
+		names = append(names, "scs")
+	}
+	for _, svcName := range names {
+		go func(name string) {
+			st, err := s.sup.Status(name)
+			if err != nil {
+				return
+			}
+			if st.State == supervisor.StateRunning || st.State == supervisor.StateStarting {
+				_ = s.sup.Restart(name)
+			}
+		}(svcName)
+	}
+}
 
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

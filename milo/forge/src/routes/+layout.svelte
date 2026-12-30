@@ -4,28 +4,26 @@
 	import { page } from '$app/state';
 	import favicon from '#lib/assets/favicon.svg';
 	import AppSidebar from '#lib/components/app-sidebar.svelte';
+	import ForgeLoginGate from '#lib/components/ForgeLoginGate.svelte';
 	import * as Sidebar from '#lib/components/ui/sidebar/index.js';
-	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { forgeApi, type AuthUser } from '#lib/api.js';
 	import { forgeCache } from '#lib/cache.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
+	import LoaderCircleIcon from '@lucide/svelte/icons/loader-circle';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
 
 	let dark = $state(false);
 	let authLoading = $state(true);
+	let serverOffline = $state(false);
 	let user = $state<AuthUser | null>(null);
 	let repos = $state<string[]>([]);
 	let isRepoPage = $derived(page.url.pathname.startsWith('/repos/'));
 
-	// Sign-in modal (guest access is enabled by default)
+	// Full-page sign-in view (guest access is enabled by default)
 	let loginOpen = $state(false);
-	let loginUser = $state('');
-	let loginPass = $state('');
-	let loginBusy = $state(false);
-	let loginError = $state<string | null>(null);
 
 	// First-run / required credential reset gate
 	let resetUser = $state('');
@@ -54,25 +52,33 @@
 		}
 	}
 
-	async function handleLogin(e: SubmitEvent) {
-		e.preventDefault();
-		loginBusy = true;
-		loginError = null;
+	async function refreshAuth() {
 		try {
-			const res = await forgeApi.login(loginUser.trim(), loginPass);
+			const res = await forgeApi.me();
 			user = res.user;
-			resetUser = res.user.username;
-			loginPass = '';
-			loginOpen = false;
-			if (!res.user.must_reset_password) {
+			serverOffline = false;
+			if (res.user) {
+				resetUser = res.user.username;
+			}
+			if (!res.user?.must_reset_password) {
 				await loadRepos();
 			}
-			notifyAuthChanged();
-		} catch (err) {
-			loginError = err instanceof Error ? err.message : 'Sign in failed';
-		} finally {
-			loginBusy = false;
+		} catch {
+			user = null;
+			serverOffline = true;
+			repos = [];
 		}
+	}
+
+	async function handleAuthenticated(nextUser: AuthUser) {
+		user = nextUser;
+		serverOffline = false;
+		resetUser = nextUser.username;
+		loginOpen = false;
+		if (!nextUser.must_reset_password) {
+			await loadRepos();
+		}
+		notifyAuthChanged();
 	}
 
 	async function handleResetCredentials(e: SubmitEvent) {
@@ -118,29 +124,13 @@
 		document.documentElement.classList.toggle('dark', dark);
 
 		const onOpenLogin = () => {
-			loginError = null;
 			loginOpen = true;
 		};
 		window.addEventListener('milo:open-login', onOpenLogin);
 
-		forgeApi
-			.me()
-			.then(async (res) => {
-				user = res.user;
-				if (res.user) {
-					resetUser = res.user.username;
-				}
-				if (!res.user?.must_reset_password) {
-					await loadRepos();
-				}
-			})
-			.catch(async () => {
-				user = null;
-				await loadRepos();
-			})
-			.finally(() => {
-				authLoading = false;
-			});
+		refreshAuth().finally(() => {
+			authLoading = false;
+		});
 
 		return () => {
 			window.removeEventListener('milo:open-login', onOpenLogin);
@@ -153,9 +143,17 @@
 </svelte:head>
 
 {#if authLoading}
-	<div class="flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground">
-		Loading...
+	<div class="flex min-h-screen items-center justify-center bg-background" role="status" aria-label="Loading">
+		<LoaderCircleIcon class="size-5 animate-spin text-muted-foreground" strokeWidth={1.75} />
 	</div>
+{:else if loginOpen}
+	<ForgeLoginGate
+		{serverOffline}
+		{dark}
+		onAuthenticated={handleAuthenticated}
+		onRetry={refreshAuth}
+		onCancel={() => (loginOpen = false)}
+	/>
 {:else if user?.must_reset_password}
 	<!-- Credential Reset Gate -->
 	<div class="flex min-h-screen items-center justify-center bg-background p-4">
@@ -216,7 +214,6 @@
 			{dark}
 			onToggleTheme={toggleTheme}
 			onOpenLogin={() => {
-				loginError = null;
 				loginOpen = true;
 			}}
 			onLogout={handleLogout}
@@ -234,50 +231,3 @@
 		</Sidebar.Inset>
 	</Sidebar.Provider>
 {/if}
-
-<!-- Sign In Modal -->
-<Dialog.Root bind:open={loginOpen}>
-	<Dialog.Content class="sm:max-w-sm">
-		<Dialog.Header>
-			<Dialog.Title>Sign in to Milo Forge</Dialog.Title>
-			<Dialog.Description>
-				Sign in to access private repositories and generate your personal access token.
-			</Dialog.Description>
-		</Dialog.Header>
-
-		{#if loginError}
-			<p class="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-				{loginError}
-			</p>
-		{/if}
-
-		<form onsubmit={handleLogin} class="space-y-4">
-			<div class="space-y-1.5">
-				<label for="forge-user" class="text-xs font-medium text-muted-foreground">Username</label>
-				<Input
-					id="forge-user"
-					bind:value={loginUser}
-					autocomplete="username"
-					disabled={loginBusy}
-					required
-				/>
-			</div>
-
-			<div class="space-y-1.5">
-				<label for="forge-pass" class="text-xs font-medium text-muted-foreground">Password</label>
-				<Input
-					id="forge-pass"
-					type="password"
-					bind:value={loginPass}
-					autocomplete="current-password"
-					disabled={loginBusy}
-					required
-				/>
-			</div>
-
-			<Button type="submit" class="w-full" disabled={loginBusy || !loginUser.trim() || !loginPass}>
-				{loginBusy ? 'Signing in...' : 'Sign in'}
-			</Button>
-		</form>
-	</Dialog.Content>
-</Dialog.Root>

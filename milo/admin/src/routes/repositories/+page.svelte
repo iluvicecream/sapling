@@ -1,5 +1,8 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
 	import {
 		miloApi,
 		getApiBase,
@@ -10,12 +13,17 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
+	import * as RadioGroup from '#lib/components/ui/radio-group/index.js';
 	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
 	import PlusIcon from '@lucide/svelte/icons/plus';
 	import Trash2Icon from '@lucide/svelte/icons/trash-2';
 	import ShieldIcon from '@lucide/svelte/icons/shield';
+	import ShieldCheckIcon from '@lucide/svelte/icons/shield-check';
+	import InfoIcon from '@lucide/svelte/icons/info';
 	import LockIcon from '@lucide/svelte/icons/lock';
 	import GlobeIcon from '@lucide/svelte/icons/globe';
+	import UserIcon from '@lucide/svelte/icons/user';
+	import UserXIcon from '@lucide/svelte/icons/user-x';
 	import XIcon from '@lucide/svelte/icons/x';
 
 	let repos = $state<RepoEntry[]>([]);
@@ -25,6 +33,20 @@
 	let connectionError = $state<string | null>(null);
 	let actionNotice = $state<string | null>(null);
 
+	// Selection & tab state
+	let selectedRepoName = $state<string>('');
+	let activeTab = $state<'info' | 'acl'>('info');
+
+	// Editable repo settings & ACL state
+	let editDesc = $state('');
+	let editVisibility = $state<RepoVisibility>('private');
+	let editReadOnly = $state(false);
+	let editReaders = $state<Set<string>>(new Set());
+	let editWriters = $state<Set<string>>(new Set());
+	let saving = $state(false);
+	let saveError = $state<string | null>(null);
+
+	// Create modal state
 	let createOpen = $state(false);
 	let newRepoName = $state('');
 	let newRepoDesc = $state('');
@@ -34,24 +56,101 @@
 	let addingRepo = $state(false);
 	let createError = $state<string | null>(null);
 
-	// Edit / ACL dialog state
-	let editTarget = $state<RepoEntry | null>(null);
-	let editDesc = $state('');
-	let editVisibility = $state<RepoVisibility>('private');
-	let editReadOnly = $state(false);
-	let editReaders = $state<Set<string>>(new Set());
-	let editWriters = $state<Set<string>>(new Set());
-	let savingEdit = $state(false);
-	let editError = $state<string | null>(null);
-
+	// Delete modal state
 	let deleteTarget = $state<string | null>(null);
 	let deleteConfirmInput = $state('');
 	let deletingRepo = $state(false);
 
 	let liveRepoSet = $derived(new Set(liveScsRepos ?? []));
-	let nonAdminUsers = $derived(users.filter((u) => u.role !== 'admin'));
+	let selectedRepo = $derived(repos.find((r) => r.name === selectedRepoName) ?? null);
+	let adminUsers = $derived(users.filter((u) => u.role === 'admin'));
+	let standardUsers = $derived(users.filter((u) => u.role !== 'admin'));
 
-	async function refreshRepos() {
+	function setsEqual(a: Set<string>, b: Iterable<string>): boolean {
+		const other = new Set(b);
+		if (a.size !== other.size) return false;
+		for (const item of a) {
+			if (!other.has(item)) return false;
+		}
+		return true;
+	}
+
+	let isDirty = $derived.by(() => {
+		if (!selectedRepo) return false;
+		const origVis: RepoVisibility = selectedRepo.visibility === 'public' ? 'public' : 'private';
+		return (
+			editDesc.trim() !== (selectedRepo.description ?? '').trim() ||
+			editVisibility !== origVis ||
+			editReadOnly !== selectedRepo.readonly ||
+			!setsEqual(editReaders, selectedRepo.acl?.readers ?? []) ||
+			!setsEqual(editWriters, selectedRepo.acl?.writers ?? [])
+		);
+	});
+
+	function loadRepoIntoForm(repo: RepoEntry) {
+		selectedRepoName = repo.name;
+		editDesc = repo.description ?? '';
+		editVisibility = repo.visibility === 'public' ? 'public' : 'private';
+		editReadOnly = repo.readonly;
+		editReaders = new Set(repo.acl?.readers ?? []);
+		editWriters = new Set(repo.acl?.writers ?? []);
+		saveError = null;
+	}
+
+	function syncUrl(repoName: string, tab: 'info' | 'acl') {
+		const params = new URLSearchParams();
+		if (repoName) params.set('repo', repoName);
+		if (tab === 'acl') params.set('tab', 'acl');
+		const qs = params.toString();
+		goto(`${resolve('/repositories')}${qs ? `?${qs}` : ''}`, { replaceState: true });
+	}
+
+	function selectRepo(repo: RepoEntry) {
+		loadRepoIntoForm(repo);
+		actionNotice = null;
+		syncUrl(repo.name, activeTab);
+	}
+
+	function selectTab(tab: 'info' | 'acl') {
+		activeTab = tab;
+		if (selectedRepoName) {
+			syncUrl(selectedRepoName, tab);
+		}
+	}
+
+	function toggleGuestRead() {
+		editVisibility = editVisibility === 'public' ? 'private' : 'public';
+	}
+
+	function toggleReader(username: string) {
+		const next = new Set(editReaders);
+		if (next.has(username)) next.delete(username);
+		else next.add(username);
+		editReaders = next;
+	}
+
+	function toggleWriter(username: string) {
+		const next = new Set(editWriters);
+		if (next.has(username)) {
+			next.delete(username);
+		} else {
+			next.add(username);
+			const nextReaders = new Set(editReaders);
+			nextReaders.add(username);
+			editReaders = nextReaders;
+		}
+		editWriters = next;
+	}
+
+	function userHasWrite(username: string): boolean {
+		return !editReadOnly && editWriters.has(username);
+	}
+
+	function userHasRead(username: string): boolean {
+		return editVisibility === 'public' || editReaders.has(username) || editWriters.has(username);
+	}
+
+	async function refreshRepos(forceReloadForm = false) {
 		try {
 			const [st, repoRes, userRes] = await Promise.all([
 				miloApi.getStatus(),
@@ -73,6 +172,20 @@
 			} else {
 				liveScsRepos = null;
 			}
+
+			const requestedRepo = page.url.searchParams.get('repo');
+			const current =
+				repos.find((r) => r.name === selectedRepoName) ??
+				(requestedRepo ? repos.find((r) => r.name === requestedRepo) : undefined) ??
+				repos[0];
+
+			if (current) {
+				if (current.name !== selectedRepoName || forceReloadForm) {
+					loadRepoIntoForm(current);
+				}
+			} else {
+				selectedRepoName = '';
+			}
 		} catch (err) {
 			connectionError = err instanceof Error ? err.message : 'Failed to connect to milo-server';
 		} finally {
@@ -80,45 +193,14 @@
 		}
 	}
 
-	function openEditRepo(repo: RepoEntry) {
-		editTarget = repo;
-		editDesc = repo.description ?? '';
-		editVisibility = repo.visibility === 'public' ? 'public' : 'private';
-		editReadOnly = repo.readonly;
-		editReaders = new Set(repo.acl?.readers ?? []);
-		editWriters = new Set(repo.acl?.writers ?? []);
-		editError = null;
-	}
-
-	function toggleReader(username: string) {
-		const next = new Set(editReaders);
-		if (next.has(username)) next.delete(username);
-		else next.add(username);
-		editReaders = next;
-	}
-
-	function toggleWriter(username: string) {
-		const next = new Set(editWriters);
-		if (next.has(username)) {
-			next.delete(username);
-		} else {
-			next.add(username);
-			// Writers implicitly have read access; keep readers in sync for clarity.
-			const nextReaders = new Set(editReaders);
-			nextReaders.add(username);
-			editReaders = nextReaders;
-		}
-		editWriters = next;
-	}
-
-	async function handleSaveEdit(e: SubmitEvent) {
+	async function handleSaveRepo(e: SubmitEvent) {
 		e.preventDefault();
-		if (!editTarget) return;
-		savingEdit = true;
-		editError = null;
+		if (!selectedRepo) return;
+		saving = true;
+		saveError = null;
 		actionNotice = null;
 		try {
-			await miloApi.updateRepo(editTarget.name, {
+			const updated = await miloApi.updateRepo(selectedRepo.name, {
 				description: editDesc.trim(),
 				visibility: editVisibility,
 				readonly: editReadOnly,
@@ -127,14 +209,13 @@
 					writers: Array.from(editWriters).sort()
 				}
 			});
-			const savedName = editTarget.name;
-			editTarget = null;
-			actionNotice = `Updated access & settings for "${savedName}" and regenerated Mononoke ACLs.`;
-			await refreshRepos();
+			repos = repos.map((r) => (r.name === updated.name ? updated : r));
+			loadRepoIntoForm(updated);
+			actionNotice = `Saved "${updated.name}" and regenerated Mononoke ACLs.`;
 		} catch (err) {
-			editError = err instanceof Error ? err.message : String(err);
+			saveError = err instanceof Error ? err.message : String(err);
 		} finally {
-			savingEdit = false;
+			saving = false;
 		}
 	}
 
@@ -145,7 +226,7 @@
 		createError = null;
 		actionNotice = null;
 		try {
-			await miloApi.createRepo({
+			const created = await miloApi.createRepo({
 				name: newRepoName.trim(),
 				description: newRepoDesc.trim() || undefined,
 				visibility: newRepoVisibility,
@@ -158,8 +239,10 @@
 			newRepoVisibility = 'private';
 			newRepoReadOnly = false;
 			createOpen = false;
-			actionNotice = 'Repository added and Mononoke config & ACLs updated.';
+			actionNotice = `Created "${created.name}" and updated Mononoke config & ACLs.`;
 			await refreshRepos();
+			const match = repos.find((r) => r.name === created.name);
+			if (match) selectRepo(match);
 		} catch (err) {
 			createError = err instanceof Error ? err.message : String(err);
 		} finally {
@@ -176,8 +259,11 @@
 			await miloApi.deleteRepo(name);
 			deleteTarget = null;
 			deleteConfirmInput = '';
-			actionNotice = `Removed repository "${name}".`;
-			await refreshRepos();
+			if (selectedRepoName === name) {
+				selectedRepoName = '';
+			}
+			actionNotice = `Removed "${name}".`;
+			await refreshRepos(true);
 		} catch (err) {
 			actionNotice = err instanceof Error ? err.message : String(err);
 		} finally {
@@ -186,146 +272,460 @@
 	}
 
 	onMount(() => {
+		if (page.url.searchParams.get('tab') === 'acl') {
+			activeTab = 'acl';
+		}
 		refreshRepos();
-		const timer = setInterval(refreshRepos, 5000);
+		const timer = setInterval(() => refreshRepos(false), 5000);
 		return () => clearInterval(timer);
 	});
 </script>
 
 <svelte:head>
 	<title>Repositories — Milo Admin</title>
-	<meta name="description" content="Manage Mononoke repositories." />
+	<meta name="description" content="Manage Mononoke repositories and ACLs." />
 </svelte:head>
 
-<div class="w-full space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<h1 class="text-2xl font-semibold tracking-tight text-foreground">Repositories</h1>
-	</div>
-
-	{#if connectionError}
-		<div class="rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
-			<p class="font-medium">Cannot reach milo-server at {getApiBase()}</p>
-			<p class="mt-1 text-xs opacity-90">{connectionError}</p>
+<div class="flex min-h-0 flex-1 flex-col lg:flex-row">
+	<!-- Left Pane: Edge-to-Edge Repository List -->
+	<aside class="flex h-56 shrink-0 flex-col border-b border-border lg:h-full lg:w-64 lg:border-r lg:border-b-0">
+		<div class="flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
+			<span class="text-sm font-semibold tracking-tight text-foreground">
+				Repositories
+				{#if repos.length > 0}
+					<span class="ml-1 font-normal text-muted-foreground">{repos.length}</span>
+				{/if}
+			</span>
+			<div class="flex items-center gap-0.5">
+				<button
+					type="button"
+					disabled={!!connectionError}
+					onclick={() => {
+						createError = null;
+						createOpen = true;
+					}}
+					title="New repository"
+					aria-label="New repository"
+					class="inline-flex size-7 cursor-pointer items-center justify-center text-muted-foreground transition hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
+				>
+					<PlusIcon class="size-4" strokeWidth={2.25} />
+				</button>
+				<button
+					type="button"
+					onclick={() => refreshRepos(false)}
+					title="Refresh"
+					aria-label="Refresh"
+					class="inline-flex size-7 cursor-pointer items-center justify-center text-muted-foreground transition hover:bg-accent hover:text-foreground"
+				>
+					<RefreshCwIcon class="size-3.5" strokeWidth={2.25} />
+				</button>
+			</div>
 		</div>
-	{/if}
 
-	{#if actionNotice}
-		<div class="flex items-center justify-between rounded-xl border border-border bg-muted/50 px-4 py-2.5 text-sm text-foreground">
-			<span>{actionNotice}</span>
-			<button
-				type="button"
-				onclick={() => (actionNotice = null)}
-				class="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition hover:bg-accent hover:text-foreground"
-				aria-label="Close"
-			>
-				<XIcon class="size-4" strokeWidth={2.5} />
-			</button>
-		</div>
-	{/if}
-
-	<!-- Repositories List -->
-	<div class="overflow-hidden rounded-xl border border-border bg-card text-card-foreground">
-		{#if loading && repos.length === 0}
-			<div class="p-6 text-center text-sm text-muted-foreground">Loading repositories...</div>
-		{:else if repos.length === 0}
-			<div class="p-6 text-center text-sm text-muted-foreground">No repositories configured.</div>
-		{:else}
-			<ul class="divide-y divide-border">
-				{#each repos as repo (repo.name)}
-					<li class="flex items-center justify-between gap-4 px-4 py-3.5 transition-colors hover:bg-muted/30">
-						<div class="min-w-0">
-							<div class="flex flex-wrap items-center gap-2">
-								<span class="text-sm font-medium">{repo.name}</span>
+		<div class="min-h-0 flex-1 overflow-y-auto">
+			{#if loading && repos.length === 0}
+				<div class="px-4 py-6 text-xs text-muted-foreground">Loading...</div>
+			{:else if repos.length === 0}
+				<div class="px-4 py-6 text-xs text-muted-foreground">No repositories.</div>
+			{:else}
+				<ul>
+					{#each repos as repo (repo.name)}
+						<li>
+							<button
+								type="button"
+								onclick={() => selectRepo(repo)}
+								class="flex w-full cursor-pointer items-center justify-between gap-2 px-4 py-2 text-left text-sm transition {repo.name ===
+								selectedRepoName
+									? 'bg-accent font-medium text-accent-foreground'
+									: 'text-foreground hover:bg-muted/50'}"
+							>
+								<div class="flex min-w-0 items-center gap-2">
+									{#if liveRepoSet.has(repo.name)}
+										<span class="size-1.5 shrink-0 rounded-full bg-emerald-500" title="Live in SCS"></span>
+									{/if}
+									<span class="truncate">{repo.name}</span>
+								</div>
 								{#if repo.visibility === 'public'}
-									<span class="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[11px] font-medium text-sky-600 dark:text-sky-400">
-										<GlobeIcon class="size-3" />
-										public
-									</span>
+									<GlobeIcon class="size-3.5 shrink-0 text-sky-500" />
 								{:else}
-									<span class="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-										<LockIcon class="size-3" />
-										private
-									</span>
+									<LockIcon class="size-3.5 shrink-0 text-muted-foreground/70" />
 								{/if}
-								<span class="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-									id:{repo.id}
-								</span>
-								<span class="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-									{repo.default_commit_identity_scheme || 'HG'}
-								</span>
-								{#if repo.readonly}
-									<span class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-600 dark:text-amber-400">
-										readonly
-									</span>
-								{/if}
-								{#if liveRepoSet.has(repo.name)}
-									<span class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[11px] text-emerald-600 dark:text-emerald-400">
-										live in SCS
-									</span>
+							</button>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+		</div>
+	</aside>
+
+	<!-- Right Pane: Edge-to-Edge Info / ACL -->
+	<div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
+		{#if connectionError}
+			<div class="border-b border-destructive/40 bg-destructive/10 px-5 py-3 text-xs text-destructive">
+				Cannot reach milo-server at {getApiBase()}: {connectionError}
+			</div>
+		{/if}
+
+		{#if actionNotice}
+			<div class="flex items-center justify-between border-b border-border bg-muted/40 px-5 py-2 text-xs text-foreground">
+				<span>{actionNotice}</span>
+				<button
+					type="button"
+					onclick={() => (actionNotice = null)}
+					class="inline-flex size-5 cursor-pointer items-center justify-center text-muted-foreground hover:text-foreground"
+					aria-label="Close"
+				>
+					<XIcon class="size-3.5" />
+				</button>
+			</div>
+		{/if}
+
+		{#if !selectedRepo}
+			<div class="flex flex-1 items-center justify-center text-sm text-muted-foreground">
+				{loading ? 'Loading repositories...' : 'Select a repository to view its info and ACL.'}
+			</div>
+		{:else}
+			<!-- Top Bar: Repo Name + Tabs -->
+			<div class="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-border px-5">
+				<div class="flex h-full items-center gap-5">
+					<div class="flex items-center gap-2">
+						<span class="text-sm font-semibold text-foreground">{selectedRepo.name}</span>
+						<span class="text-xs text-muted-foreground">
+							{selectedRepo.visibility === 'public' ? 'Public' : 'Private'}
+						</span>
+						{#if selectedRepo.readonly}
+							<span class="text-xs text-amber-600 dark:text-amber-400">· Read-only</span>
+						{/if}
+					</div>
+
+					<div class="flex h-full items-center gap-1" role="tablist">
+						<button
+							type="button"
+							role="tab"
+							aria-selected={activeTab === 'info'}
+							onclick={() => selectTab('info')}
+							class="relative inline-flex h-full cursor-pointer items-center gap-1.5 px-2.5 text-sm font-medium transition {activeTab ===
+							'info'
+								? 'text-foreground'
+								: 'text-muted-foreground hover:text-foreground'}"
+						>
+							<InfoIcon class="size-3.5" />
+							Info
+							{#if activeTab === 'info'}
+								<span class="absolute inset-x-0 bottom-0 h-0.5 bg-foreground"></span>
+							{/if}
+						</button>
+
+						<button
+							type="button"
+							role="tab"
+							aria-selected={activeTab === 'acl'}
+							onclick={() => selectTab('acl')}
+							class="relative inline-flex h-full cursor-pointer items-center gap-1.5 px-2.5 text-sm font-medium transition {activeTab ===
+							'acl'
+								? 'text-foreground'
+								: 'text-muted-foreground hover:text-foreground'}"
+						>
+							<ShieldIcon class="size-3.5" />
+							ACL
+							{#if activeTab === 'acl'}
+								<span class="absolute inset-x-0 bottom-0 h-0.5 bg-foreground"></span>
+							{/if}
+						</button>
+					</div>
+				</div>
+			</div>
+
+			{#if saveError}
+				<div class="border-b border-destructive/40 bg-destructive/10 px-5 py-2.5 text-xs text-destructive">
+					{saveError}
+				</div>
+			{/if}
+
+			<!-- Scrollable Body -->
+			<div class="min-h-0 flex-1 overflow-y-auto">
+				{#if activeTab === 'info'}
+					<form onsubmit={handleSaveRepo} class="divide-y divide-border">
+						<!-- Metadata Strip -->
+						<div class="grid grid-cols-2 gap-6 px-5 py-4 sm:grid-cols-4">
+							<div>
+								<div class="text-xs text-muted-foreground">Repo ID</div>
+								<div class="mt-0.5 font-mono text-sm font-medium text-foreground">{selectedRepo.id}</div>
+							</div>
+							<div>
+								<div class="text-xs text-muted-foreground">Commit Scheme</div>
+								<div class="mt-0.5 font-mono text-sm font-medium text-foreground">
+									{selectedRepo.default_commit_identity_scheme || 'HG'}
+								</div>
+							</div>
+							<div>
+								<div class="text-xs text-muted-foreground">Visibility</div>
+								<div class="mt-0.5 text-sm font-medium text-foreground">
+									{selectedRepo.visibility === 'public' ? 'Public' : 'Private'}
+								</div>
+							</div>
+							<div>
+								<div class="text-xs text-muted-foreground">SCS Status</div>
+								<div class="mt-0.5 text-sm font-medium text-foreground">
+									{liveRepoSet.has(selectedRepo.name) ? 'Live' : 'Not loaded'}
+								</div>
+							</div>
+						</div>
+
+						<!-- General Settings -->
+						<div class="max-w-xl space-y-4 px-5 py-5">
+							<div class="space-y-1.5">
+								<label for="info-repo-desc" class="text-xs font-medium text-muted-foreground">
+									Description
+								</label>
+								<Input
+									id="info-repo-desc"
+									bind:value={editDesc}
+									placeholder="Optional repository description"
+									disabled={saving}
+								/>
+							</div>
+
+							<label class="flex cursor-pointer items-center gap-2 text-sm text-foreground">
+								<input type="checkbox" bind:checked={editReadOnly} disabled={saving} />
+								<span>Read-only <span class="text-xs text-muted-foreground">(blocks non-admin pushes)</span></span>
+							</label>
+
+							<div class="flex items-center gap-2 pt-1">
+								<Button type="submit" size="sm" disabled={saving || !isDirty}>
+									{saving ? 'Saving...' : 'Save'}
+								</Button>
+								{#if isDirty}
+									<Button
+										type="button"
+										variant="ghost"
+										size="sm"
+										disabled={saving}
+										onclick={() => selectedRepo && loadRepoIntoForm(selectedRepo)}
+									>
+										Reset
+									</Button>
 								{/if}
 							</div>
-							{#if repo.description}
-								<p class="mt-0.5 truncate text-xs text-muted-foreground">{repo.description}</p>
+						</div>
+
+						<!-- Danger Zone -->
+						<div class="flex flex-wrap items-center justify-between gap-4 px-5 py-5">
+							<div>
+								<div class="text-sm font-medium text-foreground">Remove repository</div>
+								<p class="mt-0.5 text-xs text-muted-foreground">
+									Remove <span class="font-mono text-foreground">{selectedRepo.name}</span> from Milo and regenerate Mononoke configs.
+								</p>
+							</div>
+							<Button
+								type="button"
+								variant="ghost"
+								size="sm"
+								class="text-destructive hover:bg-destructive/10 hover:text-destructive"
+								onclick={() => {
+									deleteConfirmInput = '';
+									deleteTarget = selectedRepo?.name ?? null;
+								}}
+							>
+								<Trash2Icon class="size-3.5" />
+								Remove
+							</Button>
+						</div>
+					</form>
+				{:else}
+					<!-- ACL Tab -->
+					<form onsubmit={handleSaveRepo} class="flex min-h-full flex-col">
+						<!-- Visibility Row -->
+						<div class="flex flex-wrap items-center justify-between gap-4 border-b border-border px-5 py-4">
+							<div>
+								<div class="text-sm font-medium text-foreground">Visibility</div>
+								<p class="mt-0.5 text-xs text-muted-foreground">
+									{editVisibility === 'public'
+										? 'Public — anyone including guests can read this repository.'
+										: 'Private — requires login and read permission (or admin role).'}
+								</p>
+							</div>
+							<RadioGroup.Root
+								bind:value={editVisibility}
+								disabled={saving}
+								class="flex items-center gap-5"
+							>
+								<label for="vis-private" class="flex cursor-pointer items-center gap-2 text-sm text-foreground">
+									<RadioGroup.Item value="private" id="vis-private" />
+									<span>Private</span>
+								</label>
+								<label for="vis-public" class="flex cursor-pointer items-center gap-2 text-sm text-foreground">
+									<RadioGroup.Item value="public" id="vis-public" />
+									<span>Public</span>
+								</label>
+							</RadioGroup.Root>
+						</div>
+
+						<!-- Edge-to-Edge Permissions Matrix -->
+						<div class="flex-1 overflow-x-auto">
+							<table class="w-full text-left text-sm">
+								<thead>
+									<tr class="border-b border-border bg-muted/30 text-xs font-medium text-muted-foreground">
+										<th class="px-5 py-2.5">Principal</th>
+										<th class="px-4 py-2.5">Role</th>
+										<th class="px-4 py-2.5 text-center">Read</th>
+										<th class="px-4 py-2.5 text-center">Write</th>
+										<th class="px-5 py-2.5 text-right">Effective Access</th>
+									</tr>
+								</thead>
+								<tbody class="divide-y divide-border">
+									<!-- Guest Row -->
+									<tr class="bg-muted/15">
+										<td class="px-5 py-3">
+											<div class="flex items-center gap-2.5">
+												{#if editVisibility === 'public'}
+													<GlobeIcon class="size-4 shrink-0 text-sky-500" />
+												{:else}
+													<UserXIcon class="size-4 shrink-0 text-muted-foreground" />
+												{/if}
+												<div>
+													<div class="font-medium text-foreground">Guest</div>
+													<div class="text-[11px] text-muted-foreground">
+														Unauthenticated Forge, Git &amp; SLAPI visitors
+													</div>
+												</div>
+											</div>
+										</td>
+										<td class="px-4 py-3 text-xs text-muted-foreground">unauthenticated</td>
+										<td class="px-4 py-3 text-center">
+											<input
+												type="checkbox"
+												checked={editVisibility === 'public'}
+												disabled={saving}
+												onchange={toggleGuestRead}
+												aria-label="Guest read access (toggles public/private visibility)"
+												title="Toggles repository visibility between Public and Private"
+											/>
+										</td>
+										<td class="px-4 py-3 text-center">
+											<input
+												type="checkbox"
+												checked={false}
+												disabled
+												aria-label="Guest write access (never allowed)"
+												title="Guests can never push or write"
+											/>
+										</td>
+										<td class="px-5 py-3 text-right text-xs">
+											{#if editVisibility === 'public'}
+												<span class="font-medium text-sky-600 dark:text-sky-400">Read-only (public)</span>
+											{:else}
+												<span class="text-muted-foreground">No access (login required)</span>
+											{/if}
+										</td>
+									</tr>
+
+									<!-- Admin Rows -->
+									{#each adminUsers as u (u.username)}
+										<tr>
+											<td class="px-5 py-3">
+												<div class="flex items-center gap-2.5">
+													<ShieldCheckIcon class="size-4 shrink-0 text-emerald-500" />
+													<span class="font-medium text-foreground">{u.username}</span>
+												</div>
+											</td>
+											<td class="px-4 py-3 text-xs text-emerald-600 dark:text-emerald-400">admin</td>
+											<td class="px-4 py-3 text-center">
+												<input type="checkbox" checked disabled aria-label="{u.username} read access" />
+											</td>
+											<td class="px-4 py-3 text-center">
+												<input type="checkbox" checked disabled aria-label="{u.username} write access" />
+											</td>
+											<td class="px-5 py-3 text-right text-xs font-medium text-emerald-600 dark:text-emerald-400">
+												Full access (admin)
+											</td>
+										</tr>
+									{/each}
+
+									<!-- Standard User Rows -->
+									{#each standardUsers as u (u.username)}
+										<tr>
+											<td class="px-5 py-3">
+												<div class="flex items-center gap-2.5">
+													<UserIcon class="size-4 shrink-0 text-muted-foreground" />
+													<span class="font-medium text-foreground">{u.username}</span>
+												</div>
+											</td>
+											<td class="px-4 py-3 text-xs text-muted-foreground">user</td>
+											<td class="px-4 py-3 text-center">
+												<input
+													type="checkbox"
+													checked={userHasRead(u.username)}
+													disabled={saving || editVisibility === 'public' || editWriters.has(u.username)}
+													onchange={() => toggleReader(u.username)}
+													aria-label="{u.username} read access"
+												/>
+											</td>
+											<td class="px-4 py-3 text-center">
+												<input
+													type="checkbox"
+													checked={editWriters.has(u.username)}
+													disabled={saving || editReadOnly}
+													onchange={() => toggleWriter(u.username)}
+													aria-label="{u.username} write access"
+												/>
+											</td>
+											<td class="px-5 py-3 text-right text-xs">
+												{#if userHasWrite(u.username)}
+													<span class="font-medium text-emerald-600 dark:text-emerald-400">Read &amp; Write</span>
+												{:else if userHasRead(u.username)}
+													<span class="font-medium text-sky-600 dark:text-sky-400">
+														{#if editReadOnly && editWriters.has(u.username)}
+															Read-only (repo locked)
+														{:else if editVisibility === 'public' && !editReaders.has(u.username)}
+															Read-only (via public)
+														{:else}
+															Read-only
+														{/if}
+													</span>
+												{:else}
+													<span class="text-muted-foreground">No access</span>
+												{/if}
+											</td>
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+
+							{#if standardUsers.length === 0}
+								<div class="border-t border-border px-5 py-3 text-xs text-muted-foreground">
+									No standard users yet. Create users on the
+									<a href={resolve('/users')} class="underline underline-offset-2 hover:text-foreground">Users</a>
+									page to assign per-user ACLs.
+								</div>
 							{/if}
 						</div>
 
-						<div class="flex shrink-0 items-center gap-1">
-							<Button
-								variant="ghost"
-								size="icon-sm"
-								class="text-muted-foreground hover:text-foreground"
-								onclick={() => openEditRepo(repo)}
-								title="Access & settings"
-								aria-label="Manage access for {repo.name}"
-							>
-								<ShieldIcon class="size-4" strokeWidth={2.25} />
-							</Button>
-
-							<Button
-								variant="ghost"
-								size="icon-sm"
-								class="text-muted-foreground hover:text-destructive"
-								onclick={() => {
-									deleteConfirmInput = '';
-									deleteTarget = repo.name;
-								}}
-								title="Remove repository"
-								aria-label="Remove {repo.name}"
-							>
-								<Trash2Icon class="size-4" strokeWidth={2.5} />
-							</Button>
+						<!-- Sticky Bottom Save Bar -->
+						<div class="flex shrink-0 items-center justify-between gap-3 border-t border-border px-5 py-3">
+							<span class="text-xs text-muted-foreground">
+								{isDirty ? `Unsaved changes for ${selectedRepo.name}.` : 'All changes saved.'}
+							</span>
+							<div class="flex items-center gap-2">
+								<Button
+									type="button"
+									variant="ghost"
+									size="sm"
+									disabled={saving || !isDirty}
+									onclick={() => selectedRepo && loadRepoIntoForm(selectedRepo)}
+								>
+									Reset
+								</Button>
+								<Button type="submit" size="sm" disabled={saving || !isDirty}>
+									{saving ? 'Saving...' : 'Save ACL'}
+								</Button>
+							</div>
 						</div>
-					</li>
-				{/each}
-			</ul>
+					</form>
+				{/if}
+			</div>
 		{/if}
 	</div>
-</div>
-
-<!-- Floating Top-Right Actions -->
-<div class="fixed top-4 right-5 z-20 flex items-center gap-2">
-	<button
-		type="button"
-		disabled={!!connectionError}
-		onclick={() => {
-			createError = null;
-			createOpen = true;
-		}}
-		class="inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-card/85 px-4 text-sm font-medium text-foreground shadow-md backdrop-blur-md transition hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
-	>
-		<PlusIcon class="size-4" strokeWidth={2.5} />
-		New
-	</button>
-
-	<button
-		type="button"
-		onclick={refreshRepos}
-		title="Refresh"
-		aria-label="Refresh"
-		class="inline-flex size-10 cursor-pointer items-center justify-center rounded-full border border-border bg-card/85 text-muted-foreground shadow-md backdrop-blur-md transition hover:bg-accent hover:text-foreground"
-	>
-		<RefreshCwIcon class="size-4" strokeWidth={2.5} />
-	</button>
 </div>
 
 <!-- Create Repository Modal -->
@@ -398,109 +798,6 @@
 			<Dialog.Footer>
 				<Button type="submit" disabled={addingRepo || !newRepoName.trim()}>
 					{addingRepo ? 'Creating...' : 'Create'}
-				</Button>
-			</Dialog.Footer>
-		</form>
-	</Dialog.Content>
-</Dialog.Root>
-
-<!-- Edit Repository Access & ACL Modal -->
-<Dialog.Root
-	open={editTarget !== null}
-	onOpenChange={(open) => {
-		if (!open && !savingEdit) {
-			editTarget = null;
-			editError = null;
-		}
-	}}
->
-	<Dialog.Content class="sm:max-w-lg">
-		<Dialog.Header>
-			<Dialog.Title>Access &amp; Settings — {editTarget?.name ?? ''}</Dialog.Title>
-			<Dialog.Description>
-				Configure repository visibility and per-user Mononoke ACLs. Admins always have full read &amp; write access.
-			</Dialog.Description>
-		</Dialog.Header>
-
-		<form onsubmit={handleSaveEdit} class="space-y-4">
-			{#if editError}
-				<p class="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-					{editError}
-				</p>
-			{/if}
-
-			<div class="space-y-1.5">
-				<label for="edit-repo-visibility" class="text-xs font-medium text-muted-foreground">Visibility</label>
-				<select
-					id="edit-repo-visibility"
-					bind:value={editVisibility}
-					disabled={savingEdit}
-					class="h-9 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground"
-				>
-					<option value="private">Private — requires login &amp; read ACL</option>
-					<option value="public">Public — readable by guests &amp; all users</option>
-				</select>
-			</div>
-
-			<div class="space-y-1.5">
-				<label for="edit-repo-desc" class="text-xs font-medium text-muted-foreground">Description</label>
-				<Input id="edit-repo-desc" bind:value={editDesc} placeholder="Optional" disabled={savingEdit} />
-			</div>
-
-			<label class="flex items-center gap-2 text-sm text-muted-foreground">
-				<input type="checkbox" bind:checked={editReadOnly} disabled={savingEdit} />
-				Read-only (blocks non-admin pushes)
-			</label>
-
-			<div class="space-y-2 border-t border-border pt-3">
-				<div class="flex items-center justify-between">
-					<span class="text-xs font-medium text-muted-foreground">User Permissions</span>
-					<span class="text-[11px] text-muted-foreground">
-						{editVisibility === 'public' ? 'Public repos grant Read to everyone' : 'Select users allowed to access'}
-					</span>
-				</div>
-
-				{#if nonAdminUsers.length === 0}
-					<p class="rounded-lg border border-border bg-muted/30 px-3 py-2.5 text-xs text-muted-foreground">
-						No standard users exist yet. Create users in the Users page to assign per-repo ACLs.
-					</p>
-				{:else}
-					<div class="max-h-52 divide-y divide-border overflow-y-auto rounded-lg border border-border">
-						{#each nonAdminUsers as u (u.username)}
-							<div class="flex items-center justify-between gap-3 px-3 py-2 text-xs">
-								<span class="truncate font-medium text-foreground">{u.username}</span>
-								<div class="flex shrink-0 items-center gap-4">
-									<label class="flex items-center gap-1.5 text-muted-foreground">
-										<input
-											type="checkbox"
-											checked={editVisibility === 'public' || editReaders.has(u.username) || editWriters.has(u.username)}
-											disabled={savingEdit || editVisibility === 'public' || editWriters.has(u.username)}
-											onchange={() => toggleReader(u.username)}
-										/>
-										Read
-									</label>
-									<label class="flex items-center gap-1.5 text-muted-foreground">
-										<input
-											type="checkbox"
-											checked={editWriters.has(u.username)}
-											disabled={savingEdit || editReadOnly}
-											onchange={() => toggleWriter(u.username)}
-										/>
-										Write
-									</label>
-								</div>
-							</div>
-						{/each}
-					</div>
-				{/if}
-			</div>
-
-			<Dialog.Footer>
-				<Button type="button" variant="ghost" disabled={savingEdit} onclick={() => (editTarget = null)}>
-					Cancel
-				</Button>
-				<Button type="submit" disabled={savingEdit}>
-					{savingEdit ? 'Saving...' : 'Save ACL'}
 				</Button>
 			</Dialog.Footer>
 		</form>
