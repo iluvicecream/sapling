@@ -76,12 +76,13 @@ Pass `-DFB_FETCH_AS_OF=OFF` to use those pins in a checkout too.
 On Ubuntu 24.04, install the remaining libraries with `apt-get`.
 
 ```
-sudo apt-get install -y libclang-dev libcurl4-openssl-dev libevent-dev libgflags-dev libre2-dev libsodium-dev libssl-dev libxxhash-dev libzstd-dev ninja-build pkg-config zlib1g-dev
+sudo apt-get install -y g++-14 libclang-dev libcurl4-openssl-dev libevent-dev libgflags-dev libre2-dev libsodium-dev libssl-dev libxxhash-dev libzstd-dev ninja-build pkg-config zlib1g-dev
 ```
 
 For the Python CLI and tests, install the fbthrift-python wheel and the
 `toml`, `filelock`, `psutil` and `parameterized` modules in the Python
-environment CMake uses.
+environment CMake uses. The [EdenFS docs](https://sapling-scm.com/docs/edenfs/building)
+provide instructions on how to build the wheel.
 
 Then, from the repository root:
 
@@ -94,7 +95,7 @@ ctest --test-dir _build --output-on-failure -E 'integration_tests\.egg::'
 
 ## Getting in Contact
 
-You can [Report an Issue on GitHub](https://github.com/facebook/sapling/issues) or
+You can [Report an Issue on GitHub](https://github.com/meta/sapling/issues) or
 [Join the Discord](https://discord.gg/X6baZ94Vzh)
 
 # License

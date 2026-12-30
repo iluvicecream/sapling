@@ -1953,9 +1953,13 @@ void EdenServer::updatePeriodicTaskIntervals(const EdenConfig& config) {
       PeriodicTask::InitialDelay::SplayWithinInterval);
 #endif
 
+  // migration only, will be removed after cutoff
+  // The state file must not stop the reloads that control the writer.
+  const auto probe = config.getConfigManagerProbe();
+  const auto& policy = probe ? *probe : config;
   reloadConfigTask_.updateInterval(
       std::chrono::duration_cast<std::chrono::milliseconds>(
-          config.configReloadInterval.getValue()));
+          policy.configReloadInterval.getValue()));
 
   // The checkValidityTask_ isn't really needed on Windows, since the lock file
   // cannot be removed while we are holding it.
@@ -1996,13 +2000,14 @@ void EdenServer::updatePeriodicTaskIntervals(const EdenConfig& config) {
 #endif
 
 #ifdef EDEN_HAVE_CONFIG_MANAGER
-  const auto enableConfigManager = config.enableConfigManager.getValue();
+  // migration only, will be removed after cutoff
+  const auto enableConfigManager = policy.enableConfigManager.getValue();
   configManagerState_->enabled.store(
       enableConfigManager, std::memory_order_release);
   if (enableConfigManager) {
     configManagerTask_.updateInterval(
         std::chrono::duration_cast<std::chrono::milliseconds>(
-            config.configManagerInterval.getValue()));
+            policy.configManagerInterval.getValue()));
   } else {
     configManagerTask_.updateInterval(0s);
   }
@@ -4499,27 +4504,41 @@ void EdenServer::scheduleConfigManagerRun() {
   auto releaseInFlight = folly::makeGuard(
       [state] { state->inFlight.store(false, std::memory_order_release); });
 
-  const auto config = serverState_->getEdenConfig();
   getConfigManagerThreadPool()->add(
       [state,
-       options =
-           ConfigManagerRunOptions{
-               .edenDir = getEdenDir().copy(),
-               .username = serverState_->getUserInfo().getUsername(),
-               .localCfgrRoot = config->configManagerLocalCfgrRoot.getValue(),
-               .dryRun = config->configManagerDryRun.getValue(),
-               .successLoggingDenominator =
-                   config->configManagerSuccessLoggingDenominator.getValue(),
-               .slowRunThreshold =
-                   config->configManagerSlowRunThreshold.getValue(),
-           },
+       config = config_,
+       injector = serverState_->getSharedFaultInjector(),
+       edenDir = getEdenDir().copy(),
+       username = serverState_->getUserInfo().getUsername(),
        stats = serverState_->getStats().copy(),
        eventsLogger = serverState_->getEdenFsEventsLogger(),
-       releaseInFlight = std::move(releaseInFlight)] {
-        if (!state->enabled.load(std::memory_order_acquire)) {
+       releaseInFlight = std::move(releaseInFlight)]() mutable {
+        injector->check("configManager", "beforePolicy");
+        // migration only, will be removed after cutoff
+        // A rollback can change the policy while this run waits in the queue.
+        const auto current = config->getEdenConfig();
+        const auto probe = current->getConfigManagerProbe();
+        const auto& policy = probe ? *probe : *current;
+        if (!state->enabled.load(std::memory_order_acquire) ||
+            !policy.enableConfigManager.getValue() ||
+            policy.configManagerInterval.getValue() < 1ms) {
+          injector->check("configManager", "skipped");
           return;
         }
-        runConfigManagerAndRecord(options, *stats, *eventsLogger);
+        injector->check("configManager", "afterPolicy");
+        runConfigManagerAndRecord(
+            ConfigManagerRunOptions{
+                .edenDir = std::move(edenDir),
+                .username = std::move(username),
+                .localCfgrRoot = policy.configManagerLocalCfgrRoot.getValue(),
+                .dryRun = policy.configManagerDryRun.getValue(),
+                .successLoggingDenominator =
+                    policy.configManagerSuccessLoggingDenominator.getValue(),
+                .slowRunThreshold =
+                    policy.configManagerSlowRunThreshold.getValue(),
+            },
+            *stats,
+            *eventsLogger);
       });
 }
 #endif

@@ -24,11 +24,6 @@
 //! public because CXX requires Rust-exported functions to be reachable from
 //! the generated C++ header. They are not part of the public user-facing API.
 
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
-
-static TAIL_LIFECYCLE_CALLBACK_PANICS: AtomicU64 = AtomicU64::new(0);
-
 #[cxx::bridge(namespace = "channel_pipeline_rust")]
 pub(crate) mod ffi {
     struct FfiTailOutcome {
@@ -112,7 +107,17 @@ pub(crate) mod ffi {
         fn rust_handler_state_machine_stage_count() -> u32;
 
         fn rust_tail_endpoint_new_echo_test() -> Box<RustTailEndpointOpaque>;
-        fn rust_tail_endpoint_new_queued_test() -> Box<RustTailEndpointOpaque>;
+        fn rust_tail_endpoint_new_two_writes_test(
+            second: UniquePtr<IOBuf>,
+        ) -> Box<RustTailEndpointOpaque>;
+        fn rust_tail_endpoint_new_write_after_close_test() -> Box<RustTailEndpointOpaque>;
+        fn rust_tail_endpoint_new_write_before_take_test(
+            answer: UniquePtr<IOBuf>,
+        ) -> Box<RustTailEndpointOpaque>;
+        fn rust_tail_endpoint_last_write_test_result() -> i32;
+        fn rust_tail_endpoint_new_waiting_task_test() -> Box<RustTailEndpointOpaque>;
+        fn rust_tail_endpoint_new_cancelled_task_test() -> Box<RustTailEndpointOpaque>;
+        fn rust_tail_endpoint_wake_waiting_task_test();
         fn rust_tail_endpoint_new_lifecycle_write_test(
             message: UniquePtr<IOBuf>,
             on_activation: bool,
@@ -133,10 +138,9 @@ pub(crate) mod ffi {
         fn rust_tail_endpoint_lifecycle_write_test_counts() -> Vec<u32>;
         fn rust_tail_endpoint_lifecycle_callback_panic_count() -> u64;
         fn rust_tail_endpoint_read_outcome_test_counts() -> Vec<u64>;
-        fn rust_tail_endpoint_queued_test_completions() -> u32;
         fn rust_tail_endpoint_on_read(
             endpoint: &mut RustTailEndpointOpaque,
-            context: Pin<&mut FfiCallbackContext>,
+            pipeline: Pin<&mut PipelineImpl>,
             msg: Pin<&mut TypeErasedBox>,
         ) -> FfiTailOutcome;
         fn rust_tail_endpoint_on_exception(endpoint: &mut RustTailEndpointOpaque);
@@ -203,17 +207,38 @@ pub(crate) mod ffi {
         #[cxx_name = "LocalPipelineContext"]
         type FfiLocalPipelineContext;
 
+        #[namespace = "apache::thrift::fast_thrift::channel_pipeline"]
+        type PipelineImpl;
+        #[cxx_name = "firePipelineWrite"]
+        fn fire_pipeline_write(pipeline: Pin<&mut PipelineImpl>, message: UniquePtr<IOBuf>) -> i32;
+        #[cxx_name = "firePipelineException"]
+        fn fire_pipeline_exception(pipeline: Pin<&mut PipelineImpl>, message: &str);
+        #[cxx_name = "getPipelineEventBase"]
+        fn pipeline_event_base(pipeline: &PipelineImpl) -> *mut EventBase;
+        /// SAFETY: `storage` must be valid for a write of one `usize`. The
+        /// caller must be on the pipeline's EventBase. It may move the bytes of
+        /// the guard to another `usize` before `destroy_pipeline_guard`, because
+        /// the guard is one raw pointer.
+        #[cxx_name = "initPipelineGuard"]
+        unsafe fn init_pipeline_guard(pipeline: Pin<&mut PipelineImpl>, storage: *mut usize);
+        /// SAFETY: `storage` must contain the bytes of one live guard that
+        /// `init_pipeline_guard` constructed. The caller must be on the
+        /// pipeline's EventBase.
+        #[cxx_name = "destroyPipelineGuard"]
+        unsafe fn destroy_pipeline_guard(storage: *mut usize);
         #[cxx_name = "makeLocalPipelineContext"]
         fn make_local_pipeline_context(
-            self: Pin<&mut FfiCallbackContext>,
+            pipeline: Pin<&mut PipelineImpl>,
         ) -> UniquePtr<FfiLocalPipelineContext>;
+
+        #[cxx_name = "fireWrite"]
+        fn local_fire_write(
+            self: Pin<&mut FfiLocalPipelineContext>,
+            message: UniquePtr<IOBuf>,
+        ) -> i32;
 
         #[cxx_name = "close"]
         fn local_close(self: Pin<&mut FfiLocalPipelineContext>);
-        #[cxx_name = "awaitWriteReady"]
-        fn local_await_write_ready(self: Pin<&mut FfiLocalPipelineContext>);
-        #[cxx_name = "cancelWriteReady"]
-        fn local_cancel_write_ready(self: Pin<&mut FfiLocalPipelineContext>);
         #[cxx_name = "isClosed"]
         fn local_is_closed(self: &FfiLocalPipelineContext) -> bool;
 
@@ -234,9 +259,22 @@ pub(crate) mod ffi {
         fn event_base(self: &FfiCallbackContext) -> *mut EventBase;
         #[cxx_name = "isInEventBaseThread"]
         unsafe fn is_in_event_base_thread(event_base: *mut EventBase) -> bool;
+        /// SAFETY: `event_base` must be live, and `storage` must be valid for a
+        /// write of one `usize`. The caller may move the bytes of the
+        /// `KeepAlive` to another `usize` before
+        /// `destroy_event_base_keep_alive`, because it is one integer.
+        #[cxx_name = "initEventBaseKeepAlive"]
+        unsafe fn init_event_base_keep_alive(event_base: *mut EventBase, storage: *mut usize);
+        /// SAFETY: `storage` must contain the bytes of one live `KeepAlive` that
+        /// `init_event_base_keep_alive` constructed.
+        #[cxx_name = "destroyEventBaseKeepAlive"]
+        unsafe fn destroy_event_base_keep_alive(storage: *mut usize);
+        /// SAFETY: `event_base_keep_alive` must point to the bytes of one live
+        /// `KeepAlive` that `init_event_base_keep_alive` constructed, until this
+        /// call returns.
         #[cxx_name = "enqueueInEventBase"]
         unsafe fn enqueue_in_event_base(
-            event_base: *mut EventBase,
+            event_base_keep_alive: *const usize,
             task: usize,
             call: fn(usize),
             drop: fn(usize),
@@ -252,12 +290,6 @@ pub(crate) mod ffi {
         fn forward_read(self: Pin<&mut FfiCallbackContext>) -> i32;
         #[cxx_name = "forwardWrite"]
         fn forward_write(self: Pin<&mut FfiCallbackContext>) -> i32;
-        #[cxx_name = "fireException"]
-        unsafe fn fire_exception(
-            self: Pin<&mut FfiCallbackContext>,
-            message_data: *const u8,
-            message_size: usize,
-        );
 
         #[cxx_name = "awaitReadReady"]
         fn await_read_ready(self: Pin<&mut FfiCallbackContext>);
@@ -297,8 +329,9 @@ pub(crate) mod ffi {
         fn is_closed(self: &FfiCallbackContext) -> bool;
 
         /// SAFETY: `storage` must contain one live token constructed by
-        /// `init_context_handle`. This consumes the token exactly once and
-        /// continues immediately on its EventBase or enqueues there otherwise.
+        /// `init_context_handle`. This consumes the token exactly once. It
+        /// continues immediately on its EventBase while the loop runs, and
+        /// enqueues there otherwise.
         #[cxx_name = "fireContextHandleRead"]
         unsafe fn fire_context_handle_read(storage: *mut u8, message: UniquePtr<IOBuf>);
         /// SAFETY: same contract as `fire_context_handle_read`.
@@ -329,8 +362,10 @@ pub(crate) mod ffi {
         #[cxx_name = "destroyDeferredRead"]
         unsafe fn destroy_deferred_read(storage: *mut u8);
         /// SAFETY: `storage` must contain a live deferred-read token. The
-        /// returned pointer is non-null only on its originating EventBase and
-        /// remains borrowed from that token.
+        /// returned pointer remains borrowed from that token. It is null when
+        /// the EventBase loop runs on another thread. While the loop is idle,
+        /// every thread gets the message, unless the EventBase is in strict
+        /// mode.
         #[cxx_name = "deferredReadMessage"]
         unsafe fn deferred_read_message(storage: *mut u8) -> *mut TypeErasedBox;
     }
@@ -361,7 +396,6 @@ pub use ffi::FfiCallbackContext;
 pub use ffi::FfiLocalPipelineContext;
 pub use ffi::TypeErasedBox as FfiTypeErasedBox;
 
-use crate::BytesPtr;
 use crate::LocalTaskHandle;
 use crate::context::CallbackContext;
 use crate::erased::RustTypeErasedBox;
@@ -377,17 +411,10 @@ use crate::handler::PanickingLifecycleHandler;
 use crate::handler::PanickingTestHandler;
 use crate::handler::ReadinessProbeHandler;
 use crate::handler::RustHandler;
-use crate::tail::EchoTestTail;
-use crate::tail::LegacyWriteBenchTail;
-use crate::tail::QueuedTestTail;
-use crate::tail::ReadOutcomeTestTail;
-use crate::tail::ReturnedWriteBenchTail;
-use crate::tail::RustTailEndpoint;
 use crate::tail::RustTailEndpointOpaque;
-pub use crate::tail::TailReadOutcome;
-pub use crate::tail::TailWrite;
-pub use crate::tail::TailWriteFeedbackToken;
-pub use crate::tail::TailWriteOutcome;
+// The bridge looks for the functions that it exports in this module.
+pub use crate::tail_ffi::*;
+pub use crate::tail_test::*;
 
 pub fn local_task_handle_cancel(task: Box<LocalTaskHandle>) {
     drop(task);
@@ -592,289 +619,6 @@ pub fn rust_handler_phase5_p5_counts() -> Vec<u32> {
 }
 pub fn rust_handler_state_machine_stage_count() -> u32 {
     crate::handler::STATE_MACHINE_STAGE_COUNT
-}
-
-pub fn rust_tail_endpoint_new_echo_test() -> Box<RustTailEndpointOpaque> {
-    crate::tail::box_tail_endpoint(EchoTestTail)
-}
-
-pub fn rust_tail_endpoint_new_queued_test() -> Box<RustTailEndpointOpaque> {
-    crate::tail::box_tail_endpoint(QueuedTestTail::default())
-}
-
-pub fn rust_tail_endpoint_new_lifecycle_write_test(
-    message: cxx::UniquePtr<ffi::IOBuf>,
-    on_activation: bool,
-) -> Box<RustTailEndpointOpaque> {
-    crate::tail::box_tail_endpoint(crate::tail::LifecycleWriteTestTail::new(
-        BytesPtr::new(message),
-        on_activation,
-    ))
-}
-
-pub fn rust_tail_endpoint_new_panicking_lifecycle_write_test(
-    on_activation: bool,
-) -> Box<RustTailEndpointOpaque> {
-    crate::tail::box_tail_endpoint(crate::tail::PanickingLifecycleWriteTestTail::new(
-        on_activation,
-    ))
-}
-
-fn test_tail_write(
-    message: cxx::UniquePtr<ffi::IOBuf>,
-    token: u64,
-) -> (Option<TailWrite>, Option<TailWriteFeedbackToken>) {
-    let write = TailWrite::try_new(BytesPtr::new(message)).ok();
-    let feedback = TailWriteFeedbackToken::try_new(token).ok();
-    (write, feedback)
-}
-
-pub fn rust_tail_endpoint_new_read_outcome_test(
-    config: ffi::TailOutcomeTestConfig,
-) -> Box<RustTailEndpointOpaque> {
-    const CLOSE_ON_READ_TOKEN: u64 = u64::MAX;
-    const CLOSE_ON_READY_TOKEN: u64 = u64::MAX - 1;
-    const FEEDBACK_WRITE_TOKEN: u64 = u64::MAX - 2;
-    const ACTIVATION_WRITE_TOKEN: u64 = u64::MAX - 3;
-    let (read_write, read_feedback, read_activation_write) =
-        if config.read_token == ACTIVATION_WRITE_TOKEN {
-            (
-                None,
-                None,
-                TailWrite::try_new(BytesPtr::new(config.read_message)).ok(),
-            )
-        } else {
-            let (write, feedback) = test_tail_write(config.read_message, config.read_token);
-            (write, feedback, None)
-        };
-    let (ready_write, ready_feedback, activation_write) =
-        if config.ready_token == ACTIVATION_WRITE_TOKEN {
-            (
-                None,
-                None,
-                TailWrite::try_new(BytesPtr::new(config.ready_message)).ok(),
-            )
-        } else {
-            let (write, feedback) = test_tail_write(config.ready_message, config.ready_token);
-            (write, feedback, None)
-        };
-    let (second_ready_write, second_ready_feedback, feedback_write, second_activation_write) =
-        if config.second_ready_token == FEEDBACK_WRITE_TOKEN {
-            (
-                None,
-                None,
-                TailWrite::try_new(BytesPtr::new(config.second_ready_message))
-                    .ok()
-                    .map(TailWrite::into_bytes),
-                None,
-            )
-        } else if config.second_ready_token == ACTIVATION_WRITE_TOKEN {
-            (
-                None,
-                None,
-                None,
-                TailWrite::try_new(BytesPtr::new(config.second_ready_message)).ok(),
-            )
-        } else {
-            let (write, feedback) =
-                test_tail_write(config.second_ready_message, config.second_ready_token);
-            (write, feedback, None, None)
-        };
-    let ready_outcomes = [
-        TailWriteOutcome::new(ready_write),
-        TailWriteOutcome::new(second_ready_write),
-    ]
-    .into_iter()
-    .zip([ready_feedback, second_ready_feedback])
-    .map(|(outcome, feedback)| match feedback {
-        Some(token) => outcome.with_feedback(token),
-        None => outcome,
-    })
-    .collect();
-
-    crate::tail::box_tail_endpoint(ReadOutcomeTestTail::new(
-        HandlerResult::from_ffi(config.result),
-        read_write,
-        read_feedback,
-        ready_outcomes,
-        feedback_write,
-        read_activation_write
-            .or(activation_write)
-            .or(second_activation_write),
-        config.read_token == CLOSE_ON_READ_TOKEN,
-        config.ready_token == CLOSE_ON_READY_TOKEN,
-        config.close_on_feedback,
-    ))
-}
-
-pub fn rust_tail_endpoint_new_returned_write_bench() -> Box<RustTailEndpointOpaque> {
-    crate::tail::box_tail_endpoint(ReturnedWriteBenchTail)
-}
-
-pub fn rust_tail_endpoint_new_legacy_write_bench() -> Box<RustTailEndpointOpaque> {
-    crate::tail::box_tail_endpoint(LegacyWriteBenchTail)
-}
-
-pub fn rust_tail_endpoint_reset_test_counts() {
-    crate::tail::reset_test_counts();
-}
-
-pub fn rust_tail_endpoint_reset_lifecycle_write_test_counts() {
-    crate::tail::reset_lifecycle_write_test_counts();
-}
-
-pub fn rust_tail_endpoint_reset_lifecycle_callback_panic_count() {
-    TAIL_LIFECYCLE_CALLBACK_PANICS.store(0, Ordering::Relaxed);
-}
-
-pub fn rust_tail_endpoint_reset_read_outcome_test_counts() {
-    crate::tail::reset_read_outcome_test_counts();
-}
-
-pub fn rust_tail_endpoint_test_counts() -> Vec<u32> {
-    crate::tail::test_counts().to_vec()
-}
-
-pub fn rust_tail_endpoint_lifecycle_write_test_counts() -> Vec<u32> {
-    crate::tail::lifecycle_write_test_counts().to_vec()
-}
-
-pub fn rust_tail_endpoint_lifecycle_callback_panic_count() -> u64 {
-    TAIL_LIFECYCLE_CALLBACK_PANICS.load(Ordering::Relaxed)
-}
-
-pub fn rust_tail_endpoint_read_outcome_test_counts() -> Vec<u64> {
-    crate::tail::read_outcome_test_counts().to_vec()
-}
-
-pub fn rust_tail_endpoint_queued_test_completions() -> u32 {
-    crate::tail::queued_test_completions()
-}
-
-pub fn rust_tail_endpoint_on_read(
-    endpoint: &mut RustTailEndpointOpaque,
-    context: std::pin::Pin<&mut ffi::FfiCallbackContext>,
-    msg: std::pin::Pin<&mut TypeErasedBox>,
-) -> ffi::FfiTailOutcome {
-    if ffi::rust_teb_is_empty(msg.as_ref().get_ref()) {
-        return ffi_tail_outcome(HandlerResult::Error, None, None);
-    }
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        endpoint.inner.on_read_outcome(
-            &mut CallbackContext::new(context),
-            RustTypeErasedBox::new(msg),
-        )
-    }))
-    .unwrap_or_else(|_| TailReadOutcome::new(HandlerResult::Error));
-    let (result, write, feedback) = outcome.into_parts();
-    ffi_tail_outcome(result, write, feedback)
-}
-
-fn ffi_tail_outcome(
-    result: HandlerResult,
-    write: Option<TailWrite>,
-    feedback: Option<TailWriteFeedbackToken>,
-) -> ffi::FfiTailOutcome {
-    ffi::FfiTailOutcome {
-        result: result as i32,
-        message: write
-            .map(TailWrite::into_bytes)
-            .map(BytesPtr::into_inner)
-            .unwrap_or_else(cxx::UniquePtr::null),
-        feedback_token: feedback.map(TailWriteFeedbackToken::get).unwrap_or(0),
-    }
-}
-
-fn contain_tail(
-    endpoint: &mut RustTailEndpointOpaque,
-    callback: impl FnOnce(&mut dyn RustTailEndpoint),
-) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        callback(endpoint.inner.as_mut());
-    }));
-}
-
-fn record_tail_lifecycle_callback_panic(callback: &'static str) {
-    let panic_count = TAIL_LIFECYCLE_CALLBACK_PANICS
-        .fetch_add(1, Ordering::Relaxed)
-        .wrapping_add(1);
-    tracing::error!(
-        callback,
-        panic_count,
-        "Rust tail endpoint lifecycle callback panicked"
-    );
-}
-
-fn contain_tail_write(
-    endpoint: &mut RustTailEndpointOpaque,
-    callback_name: &'static str,
-    callback: impl FnOnce(&mut dyn RustTailEndpoint) -> Option<TailWrite>,
-) -> cxx::UniquePtr<ffi::IOBuf> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        callback(endpoint.inner.as_mut())
-    })) {
-        Ok(write) => write
-            .map(TailWrite::into_bytes)
-            .map(BytesPtr::into_inner)
-            .unwrap_or_else(cxx::UniquePtr::null),
-        Err(_) => {
-            record_tail_lifecycle_callback_panic(callback_name);
-            cxx::UniquePtr::null()
-        }
-    }
-}
-
-pub fn rust_tail_endpoint_on_exception(endpoint: &mut RustTailEndpointOpaque) {
-    contain_tail(endpoint, RustTailEndpoint::on_exception);
-}
-
-pub fn rust_tail_endpoint_on_write_ready(
-    endpoint: &mut RustTailEndpointOpaque,
-) -> ffi::FfiTailOutcome {
-    let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        endpoint.inner.on_write_ready_outcome()
-    })) {
-        Ok(outcome) => outcome,
-        Err(_) => {
-            record_tail_lifecycle_callback_panic("on_write_ready_outcome");
-            TailWriteOutcome::new(None)
-        }
-    };
-    let (write, feedback) = outcome.into_parts();
-    ffi_tail_outcome(HandlerResult::Success, write, feedback)
-}
-
-pub fn rust_tail_endpoint_on_write_result(
-    endpoint: &mut RustTailEndpointOpaque,
-    feedback_token: u64,
-    result: i32,
-) {
-    let Ok(token) = TailWriteFeedbackToken::try_new(feedback_token) else {
-        return;
-    };
-    contain_tail(endpoint, |endpoint| {
-        endpoint.on_write_result(token, HandlerResult::from_ffi(result));
-    });
-}
-
-pub fn rust_tail_endpoint_on_pipeline_active(
-    endpoint: &mut RustTailEndpointOpaque,
-) -> cxx::UniquePtr<ffi::IOBuf> {
-    contain_tail_write(endpoint, "on_pipeline_active_write", |endpoint| {
-        endpoint.on_pipeline_active_write()
-    })
-}
-
-pub fn rust_tail_endpoint_on_pipeline_inactive(endpoint: &mut RustTailEndpointOpaque) {
-    contain_tail(endpoint, RustTailEndpoint::on_pipeline_inactive);
-}
-
-pub fn rust_tail_endpoint_handler_added(endpoint: &mut RustTailEndpointOpaque) {
-    contain_tail(endpoint, RustTailEndpoint::handler_added);
-}
-
-pub fn rust_tail_endpoint_handler_removed(endpoint: &mut RustTailEndpointOpaque) {
-    contain_tail(endpoint, RustTailEndpoint::handler_removed);
 }
 
 fn dispatch_erased(

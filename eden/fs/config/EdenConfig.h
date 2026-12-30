@@ -9,6 +9,7 @@
 
 #include <folly/Portability.h>
 #include <folly/system/HardwareConcurrency.h>
+#include <array>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -125,6 +126,9 @@ class EdenConfig : private ConfigSettingManager {
     return toSourcePath(ConfigSourceType::Dynamic);
   }
 
+  // migration only, will be removed after cutoff
+  /** Returns the probe for the [config] section, or null for a fixed source. */
+  std::shared_ptr<const EdenConfig> getConfigManagerProbe() const;
   /** Get the path to client certificate. */
   const std::optional<AbsolutePath> getClientCertificate() const;
 
@@ -188,6 +192,8 @@ class EdenConfig : private ConfigSettingManager {
    */
   std::string toSourcePath(ConfigSourceType cs) const;
 
+  void reloadSource(ConfigSource& source);
+
   void parseAndApplyConfigFile(
       int configFd,
       AbsolutePathPiece configPath,
@@ -210,6 +216,7 @@ class EdenConfig : private ConfigSettingManager {
    */
   std::array<std::shared_ptr<ConfigSource>, kConfigSourceLastIndex + 1>
       configSources_;
+  std::array<std::string, kConfigSourceLastIndex + 1> sourcePaths_;
 
   /**
    * The daemon sometimes needs to invoke the CLI. In doing so, it needs to pass
@@ -965,6 +972,17 @@ class EdenConfig : private ConfigSettingManager {
   ConfigSetting<uint64_t> fuseNegativeDcacheTtlSeconds{
       "fuse:negative-dcache-ttl-seconds",
       60,
+      this};
+
+  /**
+   * Let the kernel cache the placeholder attributes (size 0, mode 0000) that a
+   * FUSE lookup returns for a file that failed to load from the backing store.
+   * Off by default, so stat, open and read of such a file fail with EIO until
+   * it can be fetched, instead of showing an empty file.
+   */
+  ConfigSetting<bool> fuseCacheUnfetchableFileAttrs{
+      "fuse:cache-unfetchable-file-attrs",
+      false,
       this};
 
   /**
@@ -1805,11 +1823,9 @@ class EdenConfig : private ConfigSettingManager {
    * available, NFS returns NFS3ERR_JUKEBOX causing the client to retry.
    * This value is also used as the threshold for logging high request counts.
    * When set to 0, no limit is enforced and no logging will occur.
+   * FSKit doesn't use this setting. It has a fixed limit.
    * Defaults to 10× CPU count on macOS (~100 on typical Macs), 0 (disabled)
    * on other platforms.
-   * FSKit stops reading requests at the limit, as FUSE does, and always has
-   * one: a value under 80, zero included, means 80, because a session that
-   * stops reading also stops reading the acknowledgements of invalidations.
    */
   ConfigSetting<uint64_t> maxFsChannelInflightRequests{
       "fschannel:max-inflight-requests",

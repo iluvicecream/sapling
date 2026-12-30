@@ -14,8 +14,9 @@
  * limitations under the License.
  */
 
-//! Borrowed, callback-scoped access to the C++ pipeline context, plus the
-//! move-only captured continuation and coroutine spawn entry points.
+//! Borrowed, callback-scoped access to the C++ pipeline context of a handler
+//! and to the pipeline of a tail, plus the move-only captured continuation and
+//! coroutine spawn entry points.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -33,6 +34,7 @@ use crate::event_base::EventBaseTask;
 use crate::event_base::FirstPoll;
 use crate::event_base::LocalTaskHandle;
 use crate::ffi::ffi::FfiCallbackContext;
+use crate::ffi::ffi::PipelineImpl;
 use crate::handler::HandlerResult;
 
 /// Owned error that can be sent through a deferred pipeline continuation.
@@ -73,21 +75,14 @@ pub struct ContextHandle {
 
 // SAFETY: native construction gives this token unique ownership of a pipeline
 // guard. Moving it between threads only relocates its two pointer-sized words;
-// native destruction runs inline on the EventBase or schedules the live token
-// back there before Rust's inline storage expires.
+// native destruction runs inline if the EventBase loop runs on this thread, and
+// otherwise schedules the live token there before Rust's inline storage expires.
 unsafe impl Send for ContextHandle {}
 
-/// A pipeline continuation confined to its originating EventBase.
-pub struct LocalContextHandle {
-    inner: ContextHandle,
-    _local: PhantomData<Rc<()>>,
-}
-
-/// Reusable pipeline access confined to one handler's EventBase and lifetime.
+/// Reusable pipeline access confined to one tail's EventBase and lifetime.
 ///
-/// Unlike [`LocalContextHandle`], this handle is connection-scoped rather than
-/// one-shot. It is intended for local stream state that may emit several
-/// outbound messages and resume after write backpressure.
+/// It is intended for local stream state that may emit several outbound
+/// messages and resume after write backpressure.
 pub struct LocalPipelineContext {
     inner: UniquePtr<crate::ffi::FfiLocalPipelineContext>,
     _local: PhantomData<Rc<()>>,
@@ -99,19 +94,23 @@ impl LocalPipelineContext {
         self.inner.pin_mut()
     }
 
-    pub fn await_write_ready(&mut self) {
-        self.inner.pin_mut().local_await_write_ready();
-    }
-
-    pub fn cancel_write_ready(&mut self) {
-        self.inner.pin_mut().local_cancel_write_ready();
+    /// Send an outbound buffer through every handler to the head.
+    ///
+    /// Returns [`HandlerResult::Error`] if the buffer is null or the pipeline
+    /// is closed.
+    ///
+    /// The owner of the pipeline must keep it alive until this returns, also
+    /// when the write fails.
+    #[must_use]
+    pub fn fire_write(&mut self, message: BytesPtr) -> HandlerResult {
+        HandlerResult::from_ffi(self.inner.pin_mut().local_fire_write(message.into_cpp()))
     }
 
     /// Close the pipeline and consume this connection-scoped handle.
     ///
-    /// Native code detaches the pipeline context before teardown can invoke
+    /// Native code detaches the pipeline before teardown can invoke
     /// `handler_removed`, so reentrant removal cannot observe this handle in
-    /// its owner's state or leave it able to access the removed context.
+    /// its owner's state or leave it able to access the closed pipeline.
     pub fn close(mut self) {
         self.inner.pin_mut().local_close();
     }
@@ -125,8 +124,9 @@ impl ContextHandle {
     /// Continue an inbound message from this captured pipeline position.
     ///
     /// This consumes the handle. The continuation runs immediately when called
-    /// on the originating EventBase and is otherwise enqueued onto that
-    /// EventBase. Moving `BytesPtr` into the native `TypeErasedBox` is zero-copy.
+    /// on the originating EventBase while its loop runs. Otherwise it is
+    /// enqueued onto that EventBase, and the loop runs it later. Moving
+    /// `BytesPtr` into the native `TypeErasedBox` is zero-copy.
     pub fn fire_read(self, message: BytesPtr) {
         let mut handle = std::mem::ManuallyDrop::new(self);
         // SAFETY: `handle` owns one live token and ManuallyDrop prevents Rust
@@ -142,8 +142,8 @@ impl ContextHandle {
     /// Continue an exception from this captured pipeline position.
     ///
     /// Native code copies the message into an owning `folly::exception_wrapper`
-    /// before this call returns. The continuation then runs immediately on the
-    /// EventBase or is enqueued there using the same one-shot semantics as data.
+    /// before this call returns. The continuation has the same one-shot,
+    /// immediate-or-enqueued semantics as [`ContextHandle::fire_read`].
     pub fn fire_exception(self, error: PipelineError) {
         let mut handle = std::mem::ManuallyDrop::new(self);
         // SAFETY: native code consumes the token exactly once and copies the
@@ -170,25 +170,6 @@ impl ContextHandle {
                 message.into_cpp(),
             );
         }
-    }
-
-    /// Continue an outbound adapter-defined message from this captured
-    /// pipeline position.
-    fn fire_write_local<A: LocalContextOutboundMessageAdapter>(self, message: A::Message) {
-        let mut handle = std::mem::ManuallyDrop::new(self);
-        // SAFETY: `handle` owns one live token and ManuallyDrop prevents Rust
-        // Drop from consuming it after the adapter transfers it to native code.
-        unsafe {
-            A::fire_context_write(handle.storage.as_mut_ptr().cast(), message);
-        }
-    }
-}
-
-impl LocalContextHandle {
-    /// Schedule an adapter-defined outbound message later in the current
-    /// EventBase loop iteration.
-    pub fn fire_write_owned<A: LocalContextOutboundMessageAdapter>(self, message: A::Message) {
-        self.inner.fire_write_local::<A>(message);
     }
 }
 
@@ -236,22 +217,6 @@ pub unsafe trait OutboundMessageAdapter {
     unsafe fn fire_deferred_write(storage: *mut u8, message: Self::Message);
 }
 
-/// Adapter for sending an owned message through a captured pipeline context.
-///
-/// # Safety
-///
-/// `fire_context_write` must consume the live [`ContextHandle`] token at
-/// `storage` exactly once and transfer `Message` into the exact native pipeline
-/// message type it represents.
-pub unsafe trait LocalContextOutboundMessageAdapter {
-    type Message;
-
-    /// # Safety
-    ///
-    /// `storage` must contain one live token owned by a [`ContextHandle`].
-    unsafe fn fire_context_write(storage: *mut u8, message: Self::Message);
-}
-
 // SAFETY: the native token has unique ownership of both the message and its
 // pipeline guard. Cross-thread resume and destruction consume the token and
 // enqueue it onto the originating EventBase before touching or destroying the
@@ -259,14 +224,17 @@ pub unsafe trait LocalContextOutboundMessageAdapter {
 unsafe impl Send for DeferredRead {}
 
 impl DeferredRead {
-    /// Borrow a typed view of the intact message on its originating EventBase.
+    /// Borrow a typed view of the intact message.
     ///
-    /// Returns `None` off the owning EventBase. The returned borrow prevents
-    /// this token from being resumed or dropped while the message is in use.
+    /// Returns `None` when the EventBase loop runs on another thread. While the
+    /// loop is idle, every thread can borrow the message, unless the EventBase is
+    /// in strict mode.
+    ///
+    /// The returned borrow prevents this token from being resumed or dropped
+    /// while the message is in use.
     pub fn borrow<M: BorrowedMessageAdapter>(&mut self) -> Option<M::View<'_>> {
-        // SAFETY: this token uniquely owns one live native deferred-read token.
-        // Native code returns its message only when called on the owning
-        // EventBase, and the resulting borrow is tied to `&mut self`.
+        // SAFETY: this token uniquely owns one live native deferred-read token
+        // and its message, and the resulting borrow is tied to `&mut self`.
         let message =
             unsafe { crate::ffi::ffi::deferred_read_message(self.storage.as_mut_ptr().cast()) };
         if message.is_null() {
@@ -285,11 +253,14 @@ impl DeferredRead {
         Some(unsafe { M::borrow(Pin::new_unchecked(message)) })
     }
 
-    /// Restore owned state into the deferred message on its originating
-    /// EventBase.
+    /// Restore owned state into the deferred message.
+    ///
+    /// Returns `false` when the adapter cannot restore the value, or when the
+    /// EventBase loop runs on another thread. While the loop is idle, every
+    /// thread can restore the message, unless the EventBase is in strict mode.
     pub fn restore_owned<A: OwnedMessageAdapter>(&mut self, value: A::Message) -> bool {
-        // SAFETY: the native token owns this message exclusively and returns
-        // it only on the originating EventBase.
+        // SAFETY: this token uniquely owns one live native deferred-read token
+        // and its message.
         let message =
             unsafe { crate::ffi::ffi::deferred_read_message(self.storage.as_mut_ptr().cast()) };
         if message.is_null() {
@@ -402,17 +373,6 @@ impl<'callback> CallbackContext<'callback> {
         }
     }
 
-    /// Propagate an exception synchronously through the current pipeline.
-    pub fn fire_exception(&mut self, error: &PipelineError) {
-        // SAFETY: native code copies the message before returning, and this
-        // callback-scoped context is live on its owning EventBase thread.
-        unsafe {
-            self.inner
-                .as_mut()
-                .fire_exception(error.message().as_ptr(), error.message().len());
-        }
-    }
-
     /// Start a Rust future on this pipeline's EventBase.
     ///
     /// The task owns the existing move-only continuation handle, which retains
@@ -420,6 +380,9 @@ impl<'callback> CallbackContext<'callback> {
     /// first poll runs inline in the current callback; wakes schedule later
     /// polls back onto this same EventBase. `complete` consumes the continuation
     /// and the future's output when the task becomes ready.
+    ///
+    /// If the future suspends, the EventBase is not destroyed before the last
+    /// waker of the future is dropped.
     pub fn spawn<T, Fut, Complete>(&mut self, future: Fut, complete: Complete)
     where
         T: Send + 'static,
@@ -486,17 +449,6 @@ impl<'callback> CallbackContext<'callback> {
         handle
     }
 
-    /// Capture reusable access to this pipeline position for an EventBase-local
-    /// endpoint. The returned handle must be dropped by `handler_removed`.
-    pub fn local_pipeline_context(&mut self) -> LocalPipelineContext {
-        let inner = self.inner.as_mut().make_local_pipeline_context();
-        assert!(!inner.is_null(), "local pipeline context must not be null");
-        LocalPipelineContext {
-            inner,
-            _local: PhantomData,
-        }
-    }
-
     /// Suspend the current inbound message without unpacking or copying it.
     ///
     /// Returns `None` if this callback has no message, the message is empty, or
@@ -535,6 +487,9 @@ impl<'callback> CallbackContext<'callback> {
     /// panic or task destruction safely cancels the read. The future is
     /// confined to this pipeline's EventBase and does not need to be `Send`.
     ///
+    /// If the future suspends, the EventBase is not destroyed before the last
+    /// waker of the future is dropped.
+    ///
     /// If the current callback has no live message, the message is empty, or it
     /// was already forwarded, this returns HandlerResult::Error without
     /// polling future or invoking complete.
@@ -557,63 +512,6 @@ impl<'callback> CallbackContext<'callback> {
             complete(deferred, future.await);
         });
         HandlerResult::Success
-    }
-
-    /// Defer the current read and queue the future's initial poll.
-    ///
-    /// Unlike [`CallbackContext::spawn_deferred_read`], this always returns to
-    /// the pipeline before polling the future. Ready and suspended futures
-    /// therefore use the same completion path later in the current EventBase
-    /// loop iteration.
-    pub fn spawn_deferred_read_queued<T, Fut, Complete>(
-        &mut self,
-        message: crate::erased::RustTypeErasedBox<'_>,
-        future: Fut,
-        complete: Complete,
-    ) -> Result<LocalTaskHandle, HandlerResult>
-    where
-        T: 'static,
-        Fut: Future<Output = T> + 'static,
-        Complete: FnOnce(DeferredRead, T) + 'static,
-    {
-        let Some(deferred) = self.defer_read(message) else {
-            return Err(HandlerResult::Error);
-        };
-        let event_base = self.inner.as_ref().get_ref().event_base();
-        Ok(EventBaseTask::enqueue_local(
-            event_base,
-            future,
-            move |output| {
-                complete(deferred, output);
-            },
-        ))
-    }
-
-    /// Register and immediately poll an EventBase-local future without
-    /// retaining the inbound message.
-    ///
-    /// `register` receives the cancellation handle before the first poll. This
-    /// makes synchronous completion and reentrant cancellation safe without an
-    /// EventBase scheduling hop.
-    pub fn spawn_local_registered<T, Fut, Register, Complete>(
-        &mut self,
-        future: Fut,
-        register: Register,
-        complete: Complete,
-    ) where
-        T: 'static,
-        Fut: Future<Output = T> + 'static,
-        Register: FnOnce(LocalTaskHandle),
-        Complete: FnOnce(LocalContextHandle, T) + 'static,
-    {
-        let event_base = self.inner.as_ref().get_ref().event_base();
-        let continuation = LocalContextHandle {
-            inner: self.context_handle(),
-            _local: PhantomData,
-        };
-        EventBaseTask::start_local_registered(event_base, future, register, move |output| {
-            complete(continuation, output)
-        });
     }
 
     /// Forward the inbound buffer downstream and return the result.
@@ -817,5 +715,122 @@ impl<'callback> CallbackContext<'callback> {
     /// Return `true` if the pipeline is closed or the owning pipeline pointer is null.
     pub fn is_closed(&self) -> bool {
         self.inner.as_ref().is_closed()
+    }
+}
+
+/// Keeps a pipeline and its EventBase alive for a task that finishes later.
+struct PipelineGuard {
+    storage: MaybeUninit<usize>,
+    _local: PhantomData<Rc<()>>,
+}
+
+impl PipelineGuard {
+    fn new(pipeline: Pin<&mut PipelineImpl>) -> Self {
+        let mut guard = Self {
+            storage: MaybeUninit::uninit(),
+            _local: PhantomData,
+        };
+        // SAFETY: `storage` has room for one `usize`. `guard` keeps its bytes
+        // until its destructor runs, also when Rust moves `guard`. The callback
+        // that lent `pipeline` runs on its EventBase.
+        unsafe {
+            crate::ffi::ffi::init_pipeline_guard(pipeline, guard.storage.as_mut_ptr());
+        }
+        guard
+    }
+}
+
+impl Drop for PipelineGuard {
+    fn drop(&mut self) {
+        // SAFETY: `storage` holds the bytes of the guard that `new` constructed,
+        // and only this call destroys it. The task that owns the guard ends on
+        // the pipeline's EventBase.
+        unsafe {
+            crate::ffi::ffi::destroy_pipeline_guard(self.storage.as_mut_ptr());
+        }
+    }
+}
+
+/// Borrowed, callback-scoped access of a tail endpoint to its pipeline.
+///
+/// No element comes after a tail, so this type has no call that passes a read
+/// on. It has no readiness waits either: the pipeline calls `on_write_ready` by
+/// itself, and a tail has no callback for read-ready.
+///
+/// Like [`CallbackContext`], it lives for one callback and is neither `Send`
+/// nor `Sync`.
+pub struct TailContext<'callback> {
+    pipeline: Pin<&'callback mut PipelineImpl>,
+}
+
+impl<'callback> TailContext<'callback> {
+    pub(crate) fn new(pipeline: Pin<&'callback mut PipelineImpl>) -> Self {
+        Self { pipeline }
+    }
+
+    /// Send an outbound buffer through every handler to the head.
+    ///
+    /// A tail may call this more than once in one callback.
+    ///
+    /// Returns [`HandlerResult::Error`] if the buffer is null or the pipeline
+    /// is closed.
+    #[must_use]
+    pub fn fire_write(&mut self, message: BytesPtr) -> HandlerResult {
+        HandlerResult::from_ffi(crate::ffi::ffi::fire_pipeline_write(
+            self.pipeline.as_mut(),
+            message.into_cpp(),
+        ))
+    }
+
+    /// Propagate an exception synchronously through the current pipeline.
+    ///
+    /// It starts at the handler next to the head. If no handler keeps it, it
+    /// comes back to this tail, whose `on_exception` runs after the current
+    /// callback returns.
+    ///
+    /// Does nothing if the pipeline is closed, so report an error before you
+    /// close the pipeline.
+    pub fn fire_exception(&mut self, error: &PipelineError) {
+        crate::ffi::ffi::fire_pipeline_exception(self.pipeline.as_mut(), error.message());
+    }
+
+    /// Capture reusable access to the pipeline for an EventBase-local
+    /// endpoint. The returned handle must be dropped by `handler_removed`.
+    pub fn local_pipeline_context(&mut self) -> LocalPipelineContext {
+        let inner = crate::ffi::ffi::make_local_pipeline_context(self.pipeline.as_mut());
+        assert!(!inner.is_null(), "local pipeline context must not be null");
+        LocalPipelineContext {
+            inner,
+            _local: PhantomData,
+        }
+    }
+
+    /// Register and immediately poll an EventBase-local future without
+    /// retaining the inbound message.
+    ///
+    /// `register` receives the cancellation handle before the first poll. This
+    /// makes synchronous completion and reentrant cancellation safe without an
+    /// EventBase scheduling hop.
+    ///
+    /// The task keeps the pipeline and its EventBase alive until it completes
+    /// or is cancelled. After that, the `LocalTaskHandle` and each waker of the
+    /// future still keep the EventBase alive until they are dropped.
+    pub fn spawn_local_registered<T, Fut, Register, Complete>(
+        &mut self,
+        future: Fut,
+        register: Register,
+        complete: Complete,
+    ) where
+        T: 'static,
+        Fut: Future<Output = T> + 'static,
+        Register: FnOnce(LocalTaskHandle),
+        Complete: FnOnce(T) + 'static,
+    {
+        let event_base = crate::ffi::ffi::pipeline_event_base(self.pipeline.as_ref().get_ref());
+        let guard = PipelineGuard::new(self.pipeline.as_mut());
+        EventBaseTask::start_local_registered(event_base, future, register, move |output| {
+            complete(output);
+            drop(guard);
+        });
     }
 }

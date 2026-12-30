@@ -96,8 +96,8 @@ the EventBase queue.
 pipeline position into a move-only, two-word `ContextHandle` that is safe to send
 to another thread. Consuming it with `fire_read`, `fire_write`, or
 `fire_exception` resumes the pipeline from that position — inline when called on
-the EventBase, enqueued when called from a worker. It is RAII: a dropped handle
-releases the native guard instead of leaking the pipeline, and delivery is
+the EventBase while its loop runs, enqueued otherwise. It is RAII: a dropped
+handle releases the native guard instead of leaking the pipeline, and delivery is
 suppressed after the pipeline closes.
 
 ```rust
@@ -114,7 +114,8 @@ HandlerResult::Success
 inline in the current callback, so a future that is already ready never leaves
 the callback frame; later wakes schedule further polls back onto that same
 EventBase. The task owns a `ContextHandle`, so the pipeline and its EventBase
-stay alive until the task finishes or is cancelled.
+stay alive until the task finishes or is cancelled. If the future suspends, the
+EventBase also stays alive until the last waker of the future is dropped.
 
 The [`CoroReadHandle`], [`CoroWriteHandle`], and [`CoroExceptionHandle`] adapters
 wrap this up so a handler body can just be an `async` closure:
@@ -135,8 +136,32 @@ a deferred result, call `DeferredRead::restore_owned` followed by `resume`; to r
 `DeferredRead::fire_write` through `OutboundMessageAdapter`. Unlike `spawn`, `spawn_deferred_read` accepts
 EventBase-confined futures without a `Send` bound.
 
-For reusable EventBase-local endpoint state, call `CallbackContext::local_pipeline_context()` and drop the returned
-`LocalPipelineContext` from the endpoint's `handler_removed` callback.
+## Tail endpoints
+
+A tail is the last element of the pipeline, and it consumes the reads. It implements [`RustTailEndpoint`]. Its read
+callbacks get a [`TailContext`] in place of a `CallbackContext`:
+
+- `fire_write` sends a buffer through the handlers to the head before it returns.
+- `fire_exception` sends an error through the pipeline before it returns. If no handler keeps the error, it comes back
+  to the tail, whose `on_exception` runs after the current callback returns.
+- `spawn_local_registered(future, register, complete)` runs the future as a task on the EventBase and passes its output
+  to your `complete` closure. The task keeps the pipeline alive until it completes or is cancelled. Your `register`
+  closure gets a `LocalTaskHandle` before the first poll:
+  - Store the handle in the endpoint, because a dropped handle cancels a task that still waits.
+  - Keep one handle for each task. If the endpoint has room for only one, the next read replaces the handle, and this
+    cancels the task that still waits.
+  - Drop a handle as soon as its task has completed. The handle keeps the memory of the task, and `~EventBase()` waits
+    until the handle is dropped. Drop all other handles in `handler_removed`, because a task that still waits keeps the
+    pipeline alive.
+- `local_pipeline_context` returns a `LocalPipelineContext`, with which the endpoint writes or closes later. The
+  `complete` closure of a task writes with it too, because the closure gets no `TailContext`. The object does not keep
+  the pipeline alive, and the pipeline may be gone after `handler_removed`. So drop the object in `handler_removed` at
+  the latest.
+
+`TailContext` has no `fire_read` and no `forward_read`, because no element comes after the tail. It also has no methods
+that wait for readiness: the pipeline calls `on_write_ready` by itself, and a tail has no callback for read-ready. A tail
+that calls one of these methods does not compile.
+
 To close the pipeline from the endpoint itself, consume the handle with `LocalPipelineContext::close()`
 — it takes `self`, so teardown's `handler_removed` has no handle left to drop.
 
@@ -182,6 +207,35 @@ cancellation: wakes arriving before, during, or concurrently with payload
 installation coalesce into exactly one scheduled poll, and wakes after completion
 are dropped. Both the inline and scheduled polls are wrapped in `catch_unwind`,
 so a panicking future cannot unwind across the FFI boundary.
+
+A wake on another thread uses the EventBase to queue the next poll. During the
+wake, a tail can drop the `LocalTaskHandle`, and this cancels the task. A
+cancelled task no longer keeps the pipeline and its EventBase alive. Without a
+`KeepAlive`, the EventBase could then be destroyed before the wake is over, and
+the wake would use freed memory.
+
+So the cell holds a `KeepAlive` of the EventBase until the cell is freed, also
+after the task has ended.
+
+A handler's coroutine does not have this problem today, because no code can cancel
+it during a wake. So its `ContextHandle` or `DeferredRead` keeps the pipeline and
+the EventBase until the poll is queued.
+
+The coroutine takes the `KeepAlive` all the same, so that one rule holds for each
+task that can be woken. No function queues a poll with a plain pointer to the
+EventBase, so a new kind of task cannot have the problem either.
+
+Each waker and each `LocalTaskHandle` keeps the cell, and `~EventBase()` waits
+until the last of them is dropped, also after the task has ended. One that
+somebody keeps for ever hangs the shutdown.
+
+The `KeepAlive` costs two atomic operations, about 23 ns:
+
+- A task of a tail always takes it.
+- A handler's coroutine takes it when its future suspends on the first poll. A
+  future that is ready on the first poll takes none.
+
+The times in the table below are older and do not include this cost.
 
 ## Cost ladder (opt-clang-lto, medians)
 
@@ -271,12 +325,17 @@ Not available:
 |------|----------|
 | `src/lib.rs` | Crate root, public re-exports, full API documentation |
 | `src/handler.rs` | `RustHandler` trait, `HandlerResult`, `NoopHandler` |
-| `src/context.rs` | `CallbackContext`, `ContextHandle`, `PipelineError`, `spawn` |
+| `src/context.rs` | `CallbackContext`, `TailContext`, `ContextHandle`, `PipelineError`, `spawn` |
+| `src/tail.rs` | `RustTailEndpoint` trait and the results that its callbacks return |
+| `src/tail_compile_fail_test.rs` | Checks that a tail cannot make a handler's calls |
 | `src/coro_handler.rs` | `Coro{Read,Write,Exception}Handle` async adapters |
 | `src/event_base.rs` | Future-to-EventBase task bridge; the Pin contract lives here |
+| `src/event_base_scheduler.rs` | Queues the polls of a task and keeps its EventBase alive |
 | `src/adapter.rs` | `RustMessageAdapter` trait and the `BytesPtr` adapter |
 | `src/erased.rs` | `RustTypeErasedBox`, `ErasedCheck` |
 | `src/ffi.rs` | CXX bridge declarations, each with a `SAFETY` contract |
+| `src/tail_ffi.rs` | Functions that the bridge exports for tail endpoints |
+| `src/tail_test.rs` | Tail endpoints for the C++ tests of `TailContext` |
 | `src/integration_test.rs` | End-to-end tests against a real C++ pipeline |
 | `src/bench.rs` | Benchmark driver for the C++ harness |
 
@@ -291,10 +350,12 @@ EventBase enqueue), `RustMessageAdapter.h`, and the test and benchmark harnesses
 # Library
 buck2 build fbcode//thrift/lib/rust/channel_pipeline:channel_pipeline
 
-# Unit tests, end-to-end tests against a real C++ pipeline, and the C++ shim tests
-buck2 test fbcode//thrift/lib/rust/channel_pipeline:channel_pipeline-unittest \
+# Doctests, unit tests, end-to-end tests against a real C++ pipeline, and the C++ shim tests
+buck2 test fbcode//thrift/lib/rust/channel_pipeline:channel_pipeline \
+           fbcode//thrift/lib/rust/channel_pipeline:channel_pipeline-unittest \
            fbcode//thrift/lib/rust/channel_pipeline:channel_pipeline_integration_test \
-           fbcode//thrift/lib/cpp2/fast_thrift/channel_pipeline/rust:adapter_test
+           fbcode//thrift/lib/cpp2/fast_thrift/channel_pipeline/rust:adapter_test \
+           fbcode//thrift/lib/cpp2/fast_thrift/channel_pipeline/rust:rust_tail_endpoint_test
 
 # Benchmark (see the cost ladder above)
 buck2 run @//mode/opt-clang-lto \
@@ -325,6 +386,8 @@ EventBase layouts never cross the boundary.
 [`DeferredRead`]: src/context.rs
 [`HandlerResult`]: src/handler.rs
 [`RustMessageAdapter`]: src/adapter.rs
+[`RustTailEndpoint`]: src/tail.rs
+[`TailContext`]: src/context.rs
 [`CoroReadHandle`]: src/coro_handler.rs
 [`CoroWriteHandle`]: src/coro_handler.rs
 [`CoroExceptionHandle`]: src/coro_handler.rs
